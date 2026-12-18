@@ -215,10 +215,11 @@ virtual input devices from the other machine.
   two-computer diagram to choose Left/Right/Above/Below/Off instead of using
   only the buttons.
 - **Active machine:** during a session the diagram highlights the machine
-  that physically holds the keyboard & mouse — the source (a glowing monitor
-  with “ACTIVE”). The **Link status** card shows the same and has
-  **Reconnect Bluetooth** and **Reconnect Wi-Fi** buttons for retrying either
-  carrier manually.
+  whose screen the keyboard & mouse are currently driving (a glowing monitor
+  with “ACTIVE”): the remote machine glows while you send, and this machine
+  glows while you receive — both GUIs agree. The **Link status** card shows
+  the same and has **Reconnect Bluetooth** and **Reconnect Wi-Fi** buttons
+  for retrying either carrier manually.
 
 For documentation/CI you can render the window without a display:
 

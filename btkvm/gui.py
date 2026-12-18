@@ -2122,11 +2122,11 @@ class MainWindow(QMainWindow):
         side = None
         if self.phase == "active":
             if self.control_state == "sending":
-                # The physical keyboard & mouse are on this machine.
-                side = "local"
-            elif self.control_state == "receiving":
-                # The other machine holds the keyboard & mouse.
+                # Input lands on the peer's screen.
                 side = "peer"
+            elif self.control_state == "receiving":
+                # Input lands on this machine's screen.
+                side = "local"
         self.session_link.set_data(placement, peer, screen, peer_size,
                                    active=self.phase == "active",
                                    active_side=side)
@@ -2235,39 +2235,39 @@ class MainWindow(QMainWindow):
             if edge:
                 self.session_detail.setText(
                     "Push firmly past the shared edge, or press "
-                    f"Ctrl+Alt+Q, to hand the keyboard & mouse to {peer}.")
+                    f"Ctrl+Alt+Q, to move the keyboard & mouse to {peer}.")
             else:
                 self.session_detail.setText(
-                    f"Press Ctrl+Alt+Q (or the button below) to hand the "
+                    f"Press Ctrl+Alt+Q (or the button below) to move the "
                     f"keyboard & mouse to {peer}.")
-            self.handover_btn.setText(f"Hand to {peer}")
+            self.handover_btn.setText(f"Move to {peer}")
             self.handover_btn.setEnabled(True)
             self.status_dot.set_color(GREEN, pulse=True)
             self.status_title.setText("Keyboard & mouse here")
         elif state == "sending":
-            self.session_state.setText("This machine has the keyboard & mouse")
+            self.session_state.setText(f"{peer} has the keyboard & mouse")
             if edge:
                 self.session_detail.setText(
-                    "Your keyboard & mouse are driving the other screen. "
+                    "The keyboard & mouse are now on the other screen. "
                     "Move back across the shared edge or press Ctrl+Alt+Q "
                     "to bring them back.")
             else:
                 self.session_detail.setText(
-                    "Your keyboard & mouse are driving the other screen. "
+                    "The keyboard & mouse are now on the other screen. "
                     "Press Ctrl+Alt+Q to bring them back.")
             self.handover_btn.setText("Bring them back")
             self.handover_btn.setEnabled(True)
             self.status_dot.set_color(ACCENT_2, pulse=True)
-            self.status_title.setText("Keyboard & mouse here")
+            self.status_title.setText(f"Keyboard & mouse on {peer}")
         elif state == "receiving":
-            self.session_state.setText(f"{peer} has the keyboard & mouse")
+            self.session_state.setText("This machine has the keyboard & mouse")
             self.session_detail.setText(
                 "The other machine's keyboard & mouse are driving this screen. "
                 "Press Ctrl+Alt+Q to take them back.")
             self.handover_btn.setText("Take them back")
             self.handover_btn.setEnabled(True)
             self.status_dot.set_color(AMBER, pulse=True)
-            self.status_title.setText(f"Keyboard & mouse on {peer}")
+            self.status_title.setText("Keyboard & mouse here")
         self._update_placement_visual()
         self._refresh_tray()
 
@@ -2407,7 +2407,8 @@ class MainWindow(QMainWindow):
             self._show_window()
 
     def _show_window(self) -> None:
-        self.showNormal()
+        if not self.isVisible():
+            self.showNormal()
         self.activateWindow()
         self.raise_()
 
@@ -2420,9 +2421,9 @@ class MainWindow(QMainWindow):
         self.act_start_stop.setText("Stop sharing" if active else "Start sharing")
         self.act_start_stop.setEnabled(True)
         if self.control_state == "sending":
-            status = "Keyboard & mouse on this machine"
-        elif self.control_state == "receiving":
             status = f"Keyboard & mouse on {self.peer_name or 'peer'}"
+        elif self.control_state == "receiving":
+            status = "Keyboard & mouse on this machine"
         elif self.phase == "active":
             status = "Session active"
         elif self.phase in ("waiting", "connecting", "reconnecting"):
