@@ -16,17 +16,18 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from PySide6.QtCore import (
-    QEvent, QPointF, QRectF, QSettings, Qt, QTimer, Signal, QObject,
+    QEvent, QPointF, QPropertyAnimation, QRectF, QSettings, Qt, QTimer,
+    Signal, QObject,
 )
 from PySide6.QtGui import (
     QAction, QColor, QFont, QIcon, QLinearGradient, QPainter, QPen,
 )
 from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog,
-    QDialogButtonBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
-    QMainWindow, QMenu, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy,
-    QStackedWidget, QSystemTrayIcon, QTabWidget, QToolButton, QVBoxLayout,
-    QWidget,
+    QDialogButtonBox, QFrame, QGraphicsOpacityEffect, QGridLayout,
+    QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMenu, QPlainTextEdit,
+    QPushButton, QScrollArea, QSizePolicy, QStackedWidget, QSystemTrayIcon,
+    QTabWidget, QToolButton, QVBoxLayout, QWidget,
 )
 
 from . import proto, transport
@@ -807,7 +808,10 @@ class PreferencesDialog(QDialog):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.setWindowTitle(f"{APP_NAME} preferences")
-        self.setMinimumWidth(520)
+        self.setMinimumSize(600, 520)
+        self.resize(680, 560)
+        self._fade_anim: QPropertyAnimation | None = None
+        self._geo_loaded = False
         tabs = QTabWidget(self)
         tabs.addTab(self._general_tab(), "General")
         tabs.addTab(self._appearance_tab(), "Appearance")
@@ -820,6 +824,27 @@ class PreferencesDialog(QDialog):
         lay = QVBoxLayout(self)
         lay.addWidget(tabs)
         lay.addWidget(buttons)
+
+    def showEvent(self, event) -> None:
+        if not self._geo_loaded:
+            self._geo_loaded = True
+            geo = QSettings("btkvm", "gui").value("prefs_geometry")
+            if geo is not None:
+                self.restoreGeometry(geo)
+        effect = QGraphicsOpacityEffect(self)
+        effect.setOpacity(0.0)
+        self.setGraphicsEffect(effect)
+        anim = QPropertyAnimation(effect, b"opacity", self)
+        anim.setDuration(160)
+        anim.setStartValue(0.0)
+        anim.setEndValue(1.0)
+        anim.start()
+        self._fade_anim = anim
+        super().showEvent(event)
+
+    def accept(self) -> None:
+        QSettings("btkvm", "gui").setValue("prefs_geometry", self.saveGeometry())
+        super().accept()
 
     # -- tabs ---------------------------------------------------------------
     def _general_tab(self) -> QWidget:
@@ -2024,15 +2049,38 @@ class MainWindow(QMainWindow):
         self._on_placement_changed(placement)
 
     def _apply_theme(self, value: str) -> None:
-        set_theme(value != "light")
+        dark = value != "light"
+        set_theme(dark)
         app = QApplication.instance()
         if app is not None:
             app.setStyleSheet(STYLE)
+        self._theme_flash(dark)
         self.update()
         if hasattr(self, "prefs"):
             self._update_placement_visual()
             self._set_phase(self.phase)
             self._on_state(self.control_state)
+
+    def _theme_flash(self, dark: bool) -> None:
+        """A quick crossfade overlay so the theme switch feels animated."""
+        if not self.isVisible():
+            return
+        overlay = QFrame(self)
+        rgb = "255, 255, 255" if dark else "0, 0, 0"
+        overlay.setStyleSheet(
+            f"background: rgba({rgb}, 0.42); border: none;")
+        overlay.setGeometry(self.rect())
+        overlay.show()
+        overlay.raise_()
+        effect = QGraphicsOpacityEffect(overlay)
+        overlay.setGraphicsEffect(effect)
+        anim = QPropertyAnimation(effect, b"opacity", self)
+        anim.setDuration(340)
+        anim.setStartValue(0.45)
+        anim.setEndValue(0.0)
+        anim.finished.connect(overlay.deleteLater)
+        anim.start()
+        self._flash_anim = anim
 
     def _on_screen_changed(self, _text: str) -> None:
         self._update_placement_visual()
@@ -2054,9 +2102,11 @@ class MainWindow(QMainWindow):
         side = None
         if self.phase == "active":
             if self.control_state == "sending":
-                side = "local"
-            elif self.control_state == "receiving":
+                # Input lands on the peer's screen.
                 side = "peer"
+            elif self.control_state == "receiving":
+                # Input lands on this machine's screen.
+                side = "local"
         self.session_link.set_data(placement, peer, screen, peer_size,
                                    active=self.phase == "active",
                                    active_side=side)
@@ -2161,42 +2211,43 @@ class MainWindow(QMainWindow):
         peer = self.peer_name or self._peer_label()
         edge = _edge_for_placement(self.placement_seg.value() or "off")
         if state == "idle":
-            self.session_state.setText("Control is on this machine")
+            self.session_state.setText("Keyboard & mouse are on this machine")
             if edge:
                 self.session_detail.setText(
                     "Push firmly past the shared edge, or press "
-                    f"Ctrl+Alt+Q, to start controlling {peer}.")
+                    f"Ctrl+Alt+Q, to move the keyboard & mouse to {peer}.")
             else:
                 self.session_detail.setText(
-                    f"Press Ctrl+Alt+Q (or the button below) to start controlling {peer}.")
-            self.handover_btn.setText(f"Hand control to {peer}")
+                    f"Press Ctrl+Alt+Q (or the button below) to move the "
+                    f"keyboard & mouse to {peer}.")
+            self.handover_btn.setText(f"Move to {peer}")
             self.handover_btn.setEnabled(True)
             self.status_dot.set_color(GREEN, pulse=True)
-            self.status_title.setText("Control is here")
+            self.status_title.setText("Keyboard & mouse here")
         elif state == "sending":
-            self.session_state.setText(f"Controlling {peer}")
+            self.session_state.setText(f"{peer} has the keyboard & mouse")
             if edge:
                 self.session_detail.setText(
-                    "Your keyboard and mouse are driving the other screen. "
+                    "The keyboard & mouse are now on the other screen. "
                     "Move back across the shared edge or press Ctrl+Alt+Q "
-                    "to bring control back.")
+                    "to bring them back.")
             else:
                 self.session_detail.setText(
-                    "Your keyboard and mouse are driving the other screen. "
-                    "Press Ctrl+Alt+Q to bring control back.")
-            self.handover_btn.setText("Bring control back")
+                    "The keyboard & mouse are now on the other screen. "
+                    "Press Ctrl+Alt+Q to bring them back.")
+            self.handover_btn.setText("Bring them back")
             self.handover_btn.setEnabled(True)
             self.status_dot.set_color(ACCENT_2, pulse=True)
-            self.status_title.setText(f"Controlling {peer}")
+            self.status_title.setText(f"Keyboard & mouse on {peer}")
         elif state == "receiving":
-            self.session_state.setText(f"{peer} is in control")
+            self.session_state.setText("This machine has the keyboard & mouse")
             self.session_detail.setText(
-                "Your local input is paused while the other machine drives this screen. "
-                "Press Ctrl+Alt+Q to take control back.")
-            self.handover_btn.setText("Take control back")
+                "The keyboard & mouse are here now. Press Ctrl+Alt+Q to "
+                "move them back to the other machine.")
+            self.handover_btn.setText("Move them back")
             self.handover_btn.setEnabled(True)
             self.status_dot.set_color(AMBER, pulse=True)
-            self.status_title.setText(f"{peer} is in control")
+            self.status_title.setText("Keyboard & mouse here")
         self._update_placement_visual()
         self._refresh_tray()
 
@@ -2347,9 +2398,9 @@ class MainWindow(QMainWindow):
         self.act_start_stop.setText("Stop sharing" if active else "Start sharing")
         self.act_start_stop.setEnabled(True)
         if self.control_state == "sending":
-            status = f"Controlling {self.peer_name or 'peer'}"
+            status = f"Keyboard & mouse on {self.peer_name or 'peer'}"
         elif self.control_state == "receiving":
-            status = f"{self.peer_name or 'Peer'} is in control"
+            status = "Keyboard & mouse on this machine"
         elif self.phase == "active":
             status = "Session active"
         elif self.phase in ("waiting", "connecting", "reconnecting"):
