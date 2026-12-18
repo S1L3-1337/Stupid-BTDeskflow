@@ -7,6 +7,7 @@ from __future__ import annotations
 import errno
 import math
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -15,16 +16,17 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from PySide6.QtCore import (
-    QPointF, QRectF, QSettings, Qt, QTimer, Signal, QObject,
+    QEvent, QPointF, QRectF, QSettings, Qt, QTimer, Signal, QObject,
 )
 from PySide6.QtGui import (
-    QColor, QFont, QIcon, QLinearGradient, QPainter, QPen,
+    QAction, QColor, QFont, QIcon, QLinearGradient, QPainter, QPen,
 )
 from PySide6.QtWidgets import (
-    QApplication, QButtonGroup, QComboBox, QFrame,
-    QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QPlainTextEdit,
-    QPushButton, QScrollArea, QSizePolicy, QStackedWidget, QToolButton,
-    QVBoxLayout, QWidget,
+    QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog,
+    QDialogButtonBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
+    QMainWindow, QMenu, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy,
+    QStackedWidget, QSystemTrayIcon, QTabWidget, QToolButton, QVBoxLayout,
+    QWidget,
 )
 
 from . import proto, transport
@@ -42,81 +44,132 @@ APP_TAGLINE = "Keyboard & mouse sharing over Bluetooth + Wi-Fi"
 # --------------------------------------------------------------------------- #
 # Palette / stylesheet
 # --------------------------------------------------------------------------- #
-BG = "#0b0d13"
-CARD = "#11141c"
-CARD_2 = "#0d1017"
-BORDER = "#232a39"
-TEXT = "#eef1f8"
-MUTED = "#8b94a8"
-FAINT = "#5b6478"
-ACCENT = "#7c5cff"
-ACCENT_2 = "#22d3ee"
-GREEN = "#34d399"
-AMBER = "#fbbf24"
-RED = "#f87171"
+THEMES = {
+    "dark": {
+        "BG": "#0b0d13", "CARD": "#11141c", "CARD_2": "#0d1017",
+        "BORDER": "#232a39", "TEXT": "#eef1f8", "MUTED": "#8b94a8",
+        "FAINT": "#5b6478", "ACCENT": "#7c5cff", "ACCENT_2": "#22d3ee",
+        "GREEN": "#34d399", "AMBER": "#fbbf24", "RED": "#f87171",
+        "ROOT0": "#0a0c11", "ROOT1": "#0b0e16", "ROOT2": "#111326",
+        "CARD_SOFT": "#0f121a", "CARD_SOFT_BORDER": "#1e2533",
+        "BTN": "#171c27", "BTN_HOVER": "#1d2432", "BTN_PRESSED": "#141923",
+        "BTN_DISABLED": "#121620", "BTN_DISABLED_BORDER": "#1d2330",
+        "FIELD": "#0d1017", "FIELD_BORDER": "#2a3142", "FIELD_HOVER": "#3b4560",
+        "LOG_BG": "#090b10", "LOG_TEXT": "#9aa4ba", "LOG_BORDER": "#1e2533",
+        "MENU_BG": "#141925", "MENU_BORDER": "#2a3142", "MENU_SEL": "#2b2455",
+        "SEG_BG": "#222944", "SEG_BORDER": "#39426a",
+        "SCROLL": "#2b3346", "SCROLL_HOVER": "#3a4560",
+        "PILL_BG": "rgba(255, 255, 255, 0.045)",
+        "PILL_BORDER": "rgba(255, 255, 255, 0.075)",
+        "MON_BG": "#0c0f16", "MON_EDGE": "#333c51",
+        "MON_L": "#1a2030", "MON_P": "#151a25", "MON_DARK": "#0d1119",
+        "LINK": "#2c3446",
+    },
+    "light": {
+        "BG": "#f2f4fa", "CARD": "#ffffff", "CARD_2": "#e9edf5",
+        "BORDER": "#d5dbe8", "TEXT": "#1b2233", "MUTED": "#5a6380",
+        "FAINT": "#8a94aa", "ACCENT": "#6a4bff", "ACCENT_2": "#0a9dc0",
+        "GREEN": "#0d8f68", "AMBER": "#b45309", "RED": "#dc2626",
+        "ROOT0": "#eef1f8", "ROOT1": "#f1f3fa", "ROOT2": "#e8ecf6",
+        "CARD_SOFT": "#f6f8fc", "CARD_SOFT_BORDER": "#d9dfea",
+        "BTN": "#eef1f7", "BTN_HOVER": "#e2e7f1", "BTN_PRESSED": "#d8deeb",
+        "BTN_DISABLED": "#f1f3f8", "BTN_DISABLED_BORDER": "#dfe4ee",
+        "FIELD": "#eef1f7", "FIELD_BORDER": "#cdd5e4", "FIELD_HOVER": "#b9c3d8",
+        "LOG_BG": "#f7f9fd", "LOG_TEXT": "#4b556b", "LOG_BORDER": "#dce2ec",
+        "MENU_BG": "#ffffff", "MENU_BORDER": "#d5dbe8", "MENU_SEL": "#e6defc",
+        "SEG_BG": "#e5defa", "SEG_BORDER": "#b8a7ff",
+        "SCROLL": "#c5cddd", "SCROLL_HOVER": "#a9b4cc",
+        "PILL_BG": "rgba(20, 30, 60, 0.05)",
+        "PILL_BORDER": "rgba(20, 30, 60, 0.10)",
+        "MON_BG": "#10141d", "MON_EDGE": "#6a7387",
+        "MON_L": "#1f2740", "MON_P": "#1b2236", "MON_DARK": "#0e1119",
+        "LINK": "#9aa6bd",
+    },
+}
 
-STYLE = f"""
+_THEME: dict[str, str] = dict(THEMES["dark"])
+BG = _THEME["BG"]
+CARD = _THEME["CARD"]
+CARD_2 = _THEME["CARD_2"]
+BORDER = _THEME["BORDER"]
+TEXT = _THEME["TEXT"]
+MUTED = _THEME["MUTED"]
+FAINT = _THEME["FAINT"]
+ACCENT = _THEME["ACCENT"]
+ACCENT_2 = _THEME["ACCENT_2"]
+GREEN = _THEME["GREEN"]
+AMBER = _THEME["AMBER"]
+RED = _THEME["RED"]
+
+
+def theme_color(key: str) -> str:
+    return _THEME.get(key, key)
+
+
+def build_style() -> str:
+    t = _THEME
+    return f"""
 * {{
     font-family: "Noto Sans", "Inter", "DejaVu Sans";
     font-size: 13px;
-    color: {TEXT};
+    color: {t["TEXT"]};
 }}
 QWidget#Root {{
     background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
-        stop:0 #0a0c11, stop:0.55 #0b0e16, stop:1 #111326);
+        stop:0 {t["ROOT0"]}, stop:0.55 {t["ROOT1"]}, stop:1 {t["ROOT2"]});
 }}
 QFrame#Card {{
-    background: {CARD};
-    border: 1px solid {BORDER};
+    background: {t["CARD"]};
+    border: 1px solid {t["BORDER"]};
     border-radius: 18px;
 }}
 QFrame#CardSoft {{
-    background: #0f121a;
-    border: 1px solid #1e2533;
+    background: {t["CARD_SOFT"]};
+    border: 1px solid {t["CARD_SOFT_BORDER"]};
     border-radius: 14px;
 }}
 QFrame#Segmented {{
-    background: {CARD_2};
-    border: 1px solid {BORDER};
+    background: {t["CARD_2"]};
+    border: 1px solid {t["BORDER"]};
     border-radius: 12px;
 }}
 QFrame#Pill {{
-    background: rgba(255, 255, 255, 0.045);
-    border: 1px solid rgba(255, 255, 255, 0.075);
+    background: {t["PILL_BG"]};
+    border: 1px solid {t["PILL_BORDER"]};
     border-radius: 12px;
 }}
 QLabel#H1 {{ font-size: 24px; font-weight: 700; }}
 QLabel#H2 {{ font-size: 19px; font-weight: 700; }}
 QLabel#H3 {{ font-size: 15px; font-weight: 600; }}
-QLabel#Sub {{ color: {MUTED}; font-size: 12px; }}
+QLabel#Sub {{ color: {t["MUTED"]}; font-size: 12px; }}
 QLabel#Section {{
-    color: {FAINT};
+    color: {t["FAINT"]};
     font-size: 10px;
     font-weight: 700;
 }}
-QLabel#Muted {{ color: {MUTED}; }}
-QLabel#Faint {{ color: {FAINT}; font-size: 11px; }}
+QLabel#Muted {{ color: {t["MUTED"]}; }}
+QLabel#Faint {{ color: {t["FAINT"]}; font-size: 11px; }}
 QLabel#Value {{ font-weight: 600; }}
 QLabel#Error {{
-    color: #fecaca;
-    background: rgba(248, 113, 113, 0.10);
-    border: 1px solid rgba(248, 113, 113, 0.30);
+    color: #b91c1c;
+    background: rgba(220, 38, 38, 0.10);
+    border: 1px solid rgba(220, 38, 38, 0.35);
     border-radius: 10px;
     padding: 8px 10px;
 }}
 QPushButton {{
-    background: #171c27;
-    border: 1px solid #2a3142;
+    background: {t["BTN"]};
+    border: 1px solid {t["FIELD_BORDER"]};
     border-radius: 10px;
     padding: 8px 13px;
     font-weight: 600;
 }}
-QPushButton:hover {{ background: #1d2432; border-color: #3a4360; }}
-QPushButton:pressed {{ background: #141923; }}
-QPushButton:disabled {{ color: {FAINT}; background: #121620; border-color: #1d2330; }}
+QPushButton:hover {{ background: {t["BTN_HOVER"]}; border-color: {t["FIELD_HOVER"]}; }}
+QPushButton:pressed {{ background: {t["BTN_PRESSED"]}; }}
+QPushButton:disabled {{ color: {t["FAINT"]}; background: {t["BTN_DISABLED"]}; border-color: {t["BTN_DISABLED_BORDER"]}; }}
 QPushButton#Primary {{
     background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
-        stop:0 {ACCENT}, stop:1 #4f8cff);
+        stop:0 {t["ACCENT"]}, stop:1 #4f8cff);
     border: none;
     border-radius: 12px;
     padding: 11px 18px;
@@ -128,64 +181,92 @@ QPushButton#Primary:hover {{
     background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
         stop:0 #8d72ff, stop:1 #66a0ff);
 }}
-QPushButton#Primary:disabled {{ background: #232a3a; color: #6f7890; }}
+QPushButton#Primary:disabled {{ background: {t["BTN_DISABLED"]}; color: {t["FAINT"]}; }}
 QPushButton#Danger {{
-    background: rgba(248, 113, 113, 0.10);
-    border: 1px solid rgba(248, 113, 113, 0.32);
-    color: #fca5a5;
+    background: rgba(220, 38, 38, 0.10);
+    border: 1px solid rgba(220, 38, 38, 0.35);
+    color: {t["RED"]};
 }}
-QPushButton#Danger:hover {{ background: rgba(248, 113, 113, 0.17); }}
+QPushButton#Danger:hover {{ background: rgba(220, 38, 38, 0.16); }}
 QPushButton#Segment {{
     background: transparent;
     border: 1px solid transparent;
     border-radius: 9px;
     padding: 7px 10px;
-    color: {MUTED};
+    color: {t["MUTED"]};
     font-weight: 600;
 }}
-QPushButton#Segment:hover {{ background: rgba(255,255,255,0.035); color: {TEXT}; }}
+QPushButton#Segment:hover {{ background: rgba(0,0,0,0.04); color: {t["TEXT"]}; }}
 QPushButton#Segment:checked {{
-    background: #222944;
-    border-color: #39426a;
-    color: white;
+    background: {t["SEG_BG"]};
+    border-color: {t["SEG_BORDER"]};
+    color: {t["TEXT"]};
 }}
 QToolButton#Disclosure {{
     background: transparent;
     border: none;
-    color: {MUTED};
+    color: {t["MUTED"]};
     padding: 4px 0;
     font-weight: 600;
     text-align: left;
 }}
-QToolButton#Disclosure:hover {{ color: {TEXT}; }}
+QToolButton#Disclosure:hover {{ color: {t["TEXT"]}; }}
+QToolButton#MenuButton {{
+    background: {t["BTN"]};
+    border: 1px solid {t["FIELD_BORDER"]};
+    border-radius: 10px;
+    padding: 6px 10px;
+    font-size: 16px;
+    font-weight: 700;
+}}
+QToolButton#MenuButton:hover {{ background: {t["BTN_HOVER"]}; }}
+QMenu {{
+    background: {t["MENU_BG"]};
+    border: 1px solid {t["MENU_BORDER"]};
+    border-radius: 10px;
+    padding: 6px;
+}}
+QMenu::item {{ padding: 7px 22px; border-radius: 7px; color: {t["TEXT"]}; }}
+QMenu::item:selected {{ background: {t["MENU_SEL"]}; }}
 QComboBox, QLineEdit {{
-    background: {CARD_2};
-    border: 1px solid #2a3142;
+    background: {t["FIELD"]};
+    border: 1px solid {t["FIELD_BORDER"]};
     border-radius: 10px;
     padding: 7px 10px;
     min-height: 22px;
-    selection-background-color: {ACCENT};
+    selection-background-color: {t["ACCENT"]};
 }}
-QComboBox:hover, QLineEdit:hover {{ border-color: #3b4560; }}
-QComboBox:focus, QLineEdit:focus {{ border-color: {ACCENT}; }}
+QComboBox:hover, QLineEdit:hover {{ border-color: {t["FIELD_HOVER"]}; }}
+QComboBox:focus, QLineEdit:focus {{ border-color: {t["ACCENT"]}; }}
 QComboBox::drop-down {{ border: none; width: 24px; }}
 QComboBox QAbstractItemView {{
-    background: #141925;
-    border: 1px solid #2a3142;
+    background: {t["MENU_BG"]};
+    border: 1px solid {t["MENU_BORDER"]};
     border-radius: 10px;
     padding: 4px;
     outline: none;
-    selection-background-color: #2b2455;
+    selection-background-color: {t["MENU_SEL"]};
 }}
+QCheckBox {{ color: {t["TEXT"]}; }}
+QCheckBox::indicator {{
+    width: 16px; height: 16px; border-radius: 4px;
+    border: 1px solid {t["FIELD_BORDER"]}; background: {t["FIELD"]};
+}}
+QCheckBox::indicator:checked {{ background: {t["ACCENT"]}; border-color: {t["ACCENT"]}; }}
+QTabWidget::pane {{ border: 1px solid {t["BORDER"]}; border-radius: 12px; top: -1px; }}
+QTabBar::tab {{
+    padding: 8px 16px; color: {t["MUTED"]}; border-radius: 9px; font-weight: 600;
+}}
+QTabBar::tab:selected {{ background: {t["SEG_BG"]}; color: {t["TEXT"]}; }}
 QPlainTextEdit#Log {{
-    background: #090b10;
-    border: 1px solid #1e2533;
+    background: {t["LOG_BG"]};
+    border: 1px solid {t["LOG_BORDER"]};
     border-radius: 10px;
-    color: #9aa4ba;
+    color: {t["LOG_TEXT"]};
     font-family: "Noto Sans Mono", "JetBrains Mono", monospace;
     font-size: 11px;
     padding: 8px;
-    selection-background-color: {ACCENT};
+    selection-background-color: {t["ACCENT"]};
 }}
 QScrollBar:vertical {{
     background: transparent;
@@ -193,15 +274,29 @@ QScrollBar:vertical {{
     margin: 2px;
 }}
 QScrollBar::handle:vertical {{
-    background: #2b3346;
+    background: {t["SCROLL"]};
     border-radius: 4px;
     min-height: 24px;
 }}
-QScrollBar::handle:vertical:hover {{ background: #3a4560; }}
+QScrollBar::handle:vertical:hover {{ background: {t["SCROLL_HOVER"]}; }}
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
 QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: transparent; }}
 """
 
+
+def set_theme(dark: bool) -> None:
+    global _THEME, BG, CARD, CARD_2, BORDER, TEXT, MUTED, FAINT, ACCENT,         ACCENT_2, GREEN, AMBER, RED, STYLE
+    _THEME = dict(THEMES["dark"] if dark else THEMES["light"])
+    BG, CARD, CARD_2, BORDER = (_THEME["BG"], _THEME["CARD"],
+                                _THEME["CARD_2"], _THEME["BORDER"])
+    TEXT = _THEME["TEXT"]
+    MUTED, FAINT = _THEME["MUTED"], _THEME["FAINT"]
+    ACCENT, ACCENT_2 = _THEME["ACCENT"], _THEME["ACCENT_2"]
+    GREEN, AMBER, RED = _THEME["GREEN"], _THEME["AMBER"], _THEME["RED"]
+    STYLE = build_style()
+
+
+STYLE = build_style()
 
 # --------------------------------------------------------------------------- #
 # Small painted widgets
@@ -291,29 +386,40 @@ class Logo(QWidget):
 
 
 class ScreenLink(QWidget):
-    """A small visual of the two monitors and the shared edge."""
+    """A visual of the two monitors, the shared edge and who is in control.
+
+    The monitor positions can be changed by dragging one monitor onto another
+    edge, which emits `placementChanged` with the new placement.
+    """
+
+    placementChanged = Signal(str)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
-        self.placement = "off"          # where THIS machine is relative to peer
+        self.placement = "off"
         self.peer_name = "Peer"
         self.local_size = (1920, 1080)
         self.peer_size: tuple[int, int] | None = None
         self.active = False
+        self.active_side: str | None = None   # "local" | "peer"
         self._phase = 0.0
         self.setMinimumHeight(128)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self.setMouseTracking(True)
         self._timer = QTimer(self)
         self._timer.setInterval(33)
         self._timer.timeout.connect(self._tick)
+        self._drag = None
 
     def set_data(self, placement: str, peer_name: str, local_size,
-                 peer_size=None, active: bool = False) -> None:
+                 peer_size=None, active: bool = False,
+                 active_side: str | None = None) -> None:
         self.placement = placement
         self.peer_name = peer_name or "Peer"
         self.local_size = local_size
         self.peer_size = peer_size
         self.active = active
+        self.active_side = active_side
         if active and not self._timer.isActive():
             self._timer.start()
         elif not active and self._timer.isActive():
@@ -329,60 +435,20 @@ class ScreenLink(QWidget):
     def _fmt(size) -> str:
         return f"{size[0]} × {size[1]}" if size else ""
 
-    def _monitor(self, p: QPainter, body: QRectF, local: bool, label: str,
-                 label_rect: QRectF, accent: str, align=Qt.AlignHCenter) -> None:
-        border = QColor(accent) if local else QColor("#333c51")
-        p.setPen(QPen(border, 2.0 if local else 1.3))
-        p.setBrush(QColor("#0c0f16"))
-        p.drawRoundedRect(body, 8, 8)
-
-        screen = body.adjusted(5, 5, -5, -5)
-        sg = QLinearGradient(screen.topLeft(), screen.bottomRight())
-        sg.setColorAt(0, QColor("#1a2030") if local else QColor("#151a25"))
-        sg.setColorAt(1, QColor("#0d1119"))
-        p.setPen(Qt.NoPen)
-        p.setBrush(sg)
-        p.drawRoundedRect(screen, 5, 5)
-
-        # Abstract window content
-        p.setBrush(QColor(accent))
-        p.setOpacity(0.16 if local else 0.09)
-        p.drawRoundedRect(screen.adjusted(6, 6, -6, -screen.height() * 0.42), 3, 3)
-        p.setOpacity(1.0)
-        p.setBrush(QColor(accent))
-        bar_h = max(1.5, screen.height() * 0.035)
-        p.drawRoundedRect(
-            QRectF(screen.left() + 6, screen.bottom() - 5 - bar_h,
-                   max(10.0, screen.width() * 0.30), bar_h), 1, 1)
-
-        # Stand
-        cx = body.center().x()
-        p.setPen(QPen(QColor("#333c51"), 1.5))
-        p.drawLine(QPointF(cx, body.bottom()), QPointF(cx, body.bottom() + 4))
-        p.drawLine(QPointF(cx - 9, body.bottom() + 4), QPointF(cx + 9, body.bottom() + 4))
-
-        # One-line label
-        p.setPen(QColor(TEXT if local else MUTED))
-        f = QFont(self.font())
-        f.setPointSizeF(9.0)
-        f.setWeight(QFont.DemiBold)
-        f.setLetterSpacing(QFont.AbsoluteSpacing, 0.4 if local else 0.0)
-        p.setFont(f)
-        p.drawText(label_rect, align | Qt.AlignVCenter, label)
-
-    def paintEvent(self, _event) -> None:
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
+    # -- geometry -----------------------------------------------------------
+    def _geometry(self) -> dict:
         rect = QRectF(self.rect()).adjusted(2, 2, -2, -2)
         w, h = rect.width(), rect.height()
+        geo = {
+            "rect": rect, "horizontal": self.placement in ("left", "right", "off"),
+            "local": QRectF(), "peer": QRectF(),
+            "local_label": QRectF(), "peer_label": QRectF(),
+            "local_align": Qt.AlignHCenter, "peer_align": Qt.AlignHCenter,
+            "start": QPointF(), "end": QPointF(),
+        }
         if w < 120 or h < 80:
-            return
-
-        local_accent = ACCENT_2 if self.active else ACCENT
-        local_label = "THIS MACHINE"
-        peer_label = self.peer_name
-        horizontal = self.placement in ("left", "right", "off")
-
+            return geo
+        horizontal = geo["horizontal"]
         if horizontal:
             gap = 62
             mw = min(205.0, (w - gap) / 2)
@@ -396,17 +462,25 @@ class ScreenLink(QWidget):
                 lx, px = rect.left() + 4, rect.left() + 4 + mw + gap
             local = QRectF(lx, top_y, mw, mh)
             peer = QRectF(px, top_y, mw, mh)
-            local_label_rect = QRectF(local.left() - 6, local.bottom() + 5,
-                                      local.width() + 12, 14)
-            peer_label_rect = QRectF(peer.left() - 6, peer.bottom() + 5,
-                                     peer.width() + 12, 14)
-            local_align = peer_align = Qt.AlignHCenter
+            geo.update({
+                "local": local, "peer": peer,
+                "local_label": QRectF(local.left() - 6, local.bottom() + 5,
+                                      local.width() + 12, 14),
+                "peer_label": QRectF(peer.left() - 6, peer.bottom() + 5,
+                                     peer.width() + 12, 14),
+            })
             if self.placement == "left":
-                start, end = QPointF(local.right(), local.center().y()), QPointF(peer.left(), peer.center().y())
+                geo["start"], geo["end"] = (
+                    QPointF(local.right(), local.center().y()),
+                    QPointF(peer.left(), peer.center().y()))
             elif self.placement == "right":
-                start, end = QPointF(local.left(), local.center().y()), QPointF(peer.right(), peer.center().y())
+                geo["start"], geo["end"] = (
+                    QPointF(local.left(), local.center().y()),
+                    QPointF(peer.right(), peer.center().y()))
             else:
-                start, end = QPointF(local.right(), local.center().y()), QPointF(peer.left(), peer.center().y())
+                geo["start"], geo["end"] = (
+                    QPointF(local.right(), local.center().y()),
+                    QPointF(peer.left(), peer.center().y()))
         else:
             gap = 10
             mw = min(175.0, w * 0.46)
@@ -417,16 +491,146 @@ class ScreenLink(QWidget):
             peer_top = top_y + mh + 19.0 + gap
             local = QRectF(cx - mw / 2, top_y, mw, mh)
             peer = QRectF(cx - mw / 2, peer_top, mw, mh)
-            local_label_rect = QRectF(local.right() + 10, local.center().y() - 7, 190, 14)
-            peer_label_rect = QRectF(peer.right() + 10, peer.center().y() - 7, 190, 14)
-            local_align = peer_align = Qt.AlignLeft
+            geo.update({
+                "local": local, "peer": peer,
+                "local_label": QRectF(local.right() + 10,
+                                      local.center().y() - 7, 190, 14),
+                "peer_label": QRectF(peer.right() + 10,
+                                     peer.center().y() - 7, 190, 14),
+                "local_align": Qt.AlignLeft, "peer_align": Qt.AlignLeft,
+            })
             if self.placement == "above":
-                start, end = QPointF(local.center().x(), local.bottom()), QPointF(peer.center().x(), peer.top())
+                geo["start"], geo["end"] = (
+                    QPointF(local.center().x(), local.bottom()),
+                    QPointF(peer.center().x(), peer.top()))
             else:
-                start, end = QPointF(local.center().x(), local.top()), QPointF(peer.center().x(), peer.bottom())
+                geo["start"], geo["end"] = (
+                    QPointF(local.center().x(), local.top()),
+                    QPointF(peer.center().x(), peer.bottom()))
+        return geo
+
+    # -- drag & drop placement ---------------------------------------------
+    def _placement_for_delta(self, dx: float, dy: float) -> str:
+        if max(abs(dx), abs(dy)) < 14.0:
+            return "off"
+        if abs(dx) >= abs(dy):
+            return "left" if dx < 0 else "right"
+        return "above" if dy < 0 else "below"
+
+    def mousePressEvent(self, event) -> None:
+        pos = event.position()
+        geo = self._geometry()
+        side = None
+        if geo["local"].adjusted(-6, -6, 6, 6).contains(pos):
+            side = "local"
+        elif geo["peer"].adjusted(-6, -6, 6, 6).contains(pos):
+            side = "peer"
+        if side is not None:
+            self._drag = (side, pos, self.placement)
+            self.setCursor(Qt.ClosedHandCursor)
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._drag is None:
+            return
+        side, press, _old = self._drag
+        pos = event.position()
+        geo = self._geometry()
+        local, peer = geo["local"].center(), geo["peer"].center()
+        if side == "local":
+            dx = pos.x() - press.x()
+            dy = pos.y() - press.y()
+            # Move the local monitor; keep peer stationary.
+            delta_x = local.x() + dx - peer.x()
+            delta_y = local.y() + dy - peer.y()
+        else:
+            dx = pos.x() - press.x()
+            dy = pos.y() - press.y()
+            delta_x = peer.x() + dx - local.x()
+            delta_y = peer.y() + dy - local.y()
+        placement = self._placement_for_delta(delta_x, delta_y)
+        if placement != self.placement:
+            self.placement = placement
+            self.update()
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if self._drag is not None:
+            self._drag = None
+            self.setCursor(Qt.ClosedHandCursor if False else Qt.OpenHandCursor)
+            self.placementChanged.emit(self.placement)
+        super().mouseReleaseEvent(event)
+
+    def enterEvent(self, event) -> None:
+        self.setCursor(Qt.OpenHandCursor)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self.setCursor(Qt.ArrowCursor)
+        super().leaveEvent(event)
+
+    # -- painting ----------------------------------------------------------
+    @staticmethod
+    def _monitor(p: QPainter, body: QRectF, local: bool, label: str,
+                 label_rect: QRectF, accent: str, align=Qt.AlignHCenter,
+                 glow: str | None = None) -> None:
+        border_color = QColor(accent) if local else QColor(theme_color("MON_EDGE"))
+        border_width = 2.0 if local else 1.3
+        if glow is not None:
+            halo = QColor(glow)
+            halo.setAlpha(70)
+            p.setPen(Qt.NoPen)
+            p.setBrush(halo)
+            p.drawRoundedRect(body.adjusted(-4, -4, 4, 4), 11, 11)
+        p.setPen(QPen(border_color, border_width))
+        p.setBrush(QColor(theme_color("MON_BG")))
+        p.drawRoundedRect(body, 8, 8)
+
+        screen = body.adjusted(5, 5, -5, -5)
+        sg = QLinearGradient(screen.topLeft(), screen.bottomRight())
+        sg.setColorAt(0, QColor(theme_color("MON_L") if local else theme_color("MON_P")))
+        sg.setColorAt(1, QColor(theme_color("MON_DARK")))
+        p.setPen(Qt.NoPen)
+        p.setBrush(sg)
+        p.drawRoundedRect(screen, 5, 5)
+
+        p.setBrush(QColor(accent))
+        p.setOpacity(0.16 if local else 0.09)
+        p.drawRoundedRect(screen.adjusted(6, 6, -6, -screen.height() * 0.42), 3, 3)
+        p.setOpacity(1.0)
+        p.setBrush(QColor(accent))
+        bar_h = max(1.5, screen.height() * 0.035)
+        p.drawRoundedRect(
+            QRectF(screen.left() + 6, screen.bottom() - 5 - bar_h,
+                   max(10.0, screen.width() * 0.30), bar_h), 1, 1)
+
+        cx = body.center().x()
+        p.setPen(QPen(QColor(theme_color("MON_EDGE")), 1.5))
+        p.drawLine(QPointF(cx, body.bottom()), QPointF(cx, body.bottom() + 4))
+        p.drawLine(QPointF(cx - 9, body.bottom() + 4), QPointF(cx + 9, body.bottom() + 4))
+
+        p.setPen(QColor(TEXT if local else MUTED))
+        f = QFont(p.font())
+        f.setPointSizeF(9.0)
+        f.setWeight(QFont.DemiBold)
+        f.setLetterSpacing(QFont.AbsoluteSpacing, 0.4 if local else 0.0)
+        p.setFont(f)
+        p.drawText(label_rect, align | Qt.AlignVCenter, label)
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        geo = self._geometry()
+        if geo["local"].width() <= 0:
+            return
+        rect = geo["rect"]
+        w, h = rect.width(), rect.height()
+        local_accent = ACCENT_2 if self.active else ACCENT
+        horizontal = geo["horizontal"]
+        start, end = geo["start"], geo["end"]
 
         # connection line
-        line_pen = QPen(QColor("#2c3446"), 2.0, Qt.DashLine)
+        line_pen = QPen(QColor(theme_color("LINK")), 2.0, Qt.DashLine)
         line_pen.setDashPattern([3, 4])
         p.setPen(line_pen)
         p.drawLine(start, end)
@@ -438,7 +642,6 @@ class ScreenLink(QWidget):
             pen.setCapStyle(Qt.RoundCap)
             p.setPen(pen)
             p.drawLine(start, end)
-            # travelling spark
             t = self._phase
             pt = QPointF(start.x() + (end.x() - start.x()) * t,
                          start.y() + (end.y() - start.y()) * t)
@@ -448,24 +651,51 @@ class ScreenLink(QWidget):
                 p.setPen(Qt.NoPen)
                 p.setBrush(c)
                 p.drawEllipse(pt, radius, radius)
+
         # shared edge accent on local monitor
         edge_pen = QPen(QColor(local_accent), 2.6)
         edge_pen.setCapStyle(Qt.RoundCap)
         p.setPen(edge_pen)
         if self.placement == "left":
-            p.drawLine(QPointF(local.right(), local.top() + 9), QPointF(local.right(), local.bottom() - 9))
+            p.drawLine(QPointF(geo["local"].right(), geo["local"].top() + 9),
+                       QPointF(geo["local"].right(), geo["local"].bottom() - 9))
         elif self.placement == "right":
-            p.drawLine(QPointF(local.left(), local.top() + 9), QPointF(local.left(), local.bottom() - 9))
+            p.drawLine(QPointF(geo["local"].left(), geo["local"].top() + 9),
+                       QPointF(geo["local"].left(), geo["local"].bottom() - 9))
         elif self.placement == "above":
-            p.drawLine(QPointF(local.left() + 9, local.bottom()), QPointF(local.right() - 9, local.bottom()))
+            p.drawLine(QPointF(geo["local"].left() + 9, geo["local"].bottom()),
+                       QPointF(geo["local"].right() - 9, geo["local"].bottom()))
         elif self.placement == "below":
-            p.drawLine(QPointF(local.left() + 9, local.top()), QPointF(local.right() - 9, local.top()))
+            p.drawLine(QPointF(geo["local"].left() + 9, geo["local"].top()),
+                       QPointF(geo["local"].right() - 9, geo["local"].top()))
 
-        self._monitor(p, local, True, local_label, local_label_rect, local_accent,
-                      local_align)
-        self._monitor(p, peer, False, peer_label, peer_label_rect, local_accent,
-                      peer_align)
+        glow_local = glow_peer = None
+        if self.active and self.active_side == "local":
+            glow_local = ACCENT
+        elif self.active and self.active_side == "peer":
+            glow_peer = ACCENT
 
+        local_label = "THIS MACHINE"
+        if glow_local:
+            local_label = "THIS MACHINE · ACTIVE"
+        peer_label = self.peer_name
+        if glow_peer:
+            peer_label = f"{self.peer_name} · ACTIVE"
+
+        self._monitor(p, geo["local"], True, local_label, geo["local_label"],
+                      local_accent, geo["local_align"], glow=glow_local)
+        self._monitor(p, geo["peer"], False, peer_label, geo["peer_label"],
+                      local_accent, geo["peer_align"], glow=glow_peer)
+
+        if w > 260:
+            hint = "drag a monitor to rearrange" if not self.active else ""
+            if hint:
+                p.setPen(QColor(MUTED))
+                f = QFont(self.font())
+                f.setPointSizeF(8.5)
+                p.setFont(f)
+                p.drawText(QRectF(rect.left(), rect.top() - 1, rect.width(), 12),
+                           Qt.AlignHCenter, hint)
 
 class ScrollPage(QWidget):
     """Host widget for QScrollArea.
@@ -522,6 +752,304 @@ class Segmented(QFrame):
             if b.isChecked():
                 return v
         return ""
+
+
+# --------------------------------------------------------------------------- #
+# Autostart / preferences
+# --------------------------------------------------------------------------- #
+def _autostart_path() -> Path:
+    return Path.home() / ".config" / "autostart" / "btkvm.desktop"
+
+
+def _autostart_enabled() -> bool:
+    return _autostart_path().exists()
+
+
+def _launcher_args() -> list[str]:
+    launcher = Path.home() / ".local" / "bin" / "btkvm-gui"
+    if launcher.exists():
+        return [str(launcher), "--hidden"]
+    python = shutil.which("python3")
+    if python:
+        return [python, "-m", "btkvm", "gui", "--hidden"]
+    return ["python3", "-m", "btkvm", "gui", "--hidden"]
+
+
+def _set_autostart(enabled: bool) -> None:
+    path = _autostart_path()
+    if not enabled:
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    args = _launcher_args()
+    exec_line = " ".join(f'"{a}"' for a in args)
+    path.write_text(
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Name=btkvm\n"
+        "Comment=Share a keyboard and mouse between Linux machines\n"
+        f"Exec={exec_line}\n"
+        "Icon=btkvm\n"
+        "Terminal=false\n"
+        "X-GNOME-Autostart-enabled=true\n"
+    )
+
+
+class PreferencesDialog(QDialog):
+    """Everything that used to live in Advanced settings, plus general options."""
+
+    themeChanged = Signal(str)
+    changed = Signal()
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(f"{APP_NAME} preferences")
+        self.setMinimumWidth(520)
+        tabs = QTabWidget(self)
+        tabs.addTab(self._general_tab(), "General")
+        tabs.addTab(self._appearance_tab(), "Appearance")
+        tabs.addTab(self._devices_tab(), "Devices")
+        tabs.addTab(self._network_tab(), "Network")
+        tabs.addTab(self._screen_tab(), "Screen & edge")
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        lay = QVBoxLayout(self)
+        lay.addWidget(tabs)
+        lay.addWidget(buttons)
+
+    # -- tabs ---------------------------------------------------------------
+    def _general_tab(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setSpacing(9)
+        self.autostart_check = QCheckBox("Start with the desktop session")
+        self.close_check = QCheckBox("Close window hides to tray")
+        self.minimize_check = QCheckBox("Minimizing hides to tray")
+        self.start_minimized_check = QCheckBox("Start minimized to tray")
+        for box in (self.autostart_check, self.close_check,
+                    self.minimize_check, self.start_minimized_check):
+            box.setCursor(Qt.PointingHandCursor)
+            lay.addWidget(box)
+        self.autostart_check.toggled.connect(_set_autostart)
+        for box in (self.close_check, self.minimize_check,
+                    self.start_minimized_check):
+            box.toggled.connect(lambda _=False: self.changed.emit())
+        note = QLabel("Autostart launches btkvm hidden to the tray so sharing "
+                      "keeps working after login.")
+        note.setObjectName("Faint")
+        note.setWordWrap(True)
+        lay.addWidget(note)
+        lay.addStretch(1)
+        return page
+
+    def _appearance_tab(self) -> QWidget:
+        page = QWidget()
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setSpacing(9)
+        lay.addWidget(QLabel("Theme"))
+        self.theme_combo = Segmented([("dark", "Dark"), ("light", "Light")])
+        self.theme_combo.changed.connect(self._theme_picked)
+        lay.addWidget(self.theme_combo)
+        note = QLabel("The theme applies immediately and is saved with your "
+                      "other preferences.")
+        note.setObjectName("Faint")
+        note.setWordWrap(True)
+        lay.addWidget(note)
+        lay.addStretch(1)
+        return page
+
+    def _devices_tab(self) -> QWidget:
+        page = QWidget()
+        lay = QGridLayout(page)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setVerticalSpacing(8)
+        lay.setHorizontalSpacing(8)
+        self.kbd_combo = QComboBox()
+        self.mouse_combo = QComboBox()
+        for combo in (self.kbd_combo, self.mouse_combo):
+            combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            combo.setMinimumContentsLength(8)
+        rescan = QPushButton("Rescan input devices")
+        rescan.setCursor(Qt.PointingHandCursor)
+        rescan.clicked.connect(self.refresh_devices)
+        lay.addWidget(QLabel("Keyboard"), 0, 0)
+        lay.addWidget(self.kbd_combo, 0, 1)
+        lay.addWidget(QLabel("Mouse / touchpad"), 1, 0)
+        lay.addWidget(self.mouse_combo, 1, 1)
+        lay.addWidget(rescan, 2, 0, 1, 2)
+        note = QLabel("Choose explicit devices only if auto-detection picks "
+                      "the wrong one.")
+        note.setObjectName("Faint")
+        note.setWordWrap(True)
+        lay.addWidget(note, 3, 0, 1, 2)
+        lay.setRowStretch(4, 1)
+        return page
+
+    def _network_tab(self) -> QWidget:
+        page = QWidget()
+        lay = QGridLayout(page)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setVerticalSpacing(8)
+        lay.setHorizontalSpacing(8)
+        self.channel_combo = QComboBox()
+        for ch in range(1, 31):
+            self.channel_combo.addItem(f"Channel {ch}", ch)
+        self.transport_combo = QComboBox()
+        for value, text in (("bt", "Bluetooth only"),
+                            ("both", "Bluetooth + Wi-Fi"),
+                            ("wifi", "Wi-Fi only")):
+            self.transport_combo.addItem(text, value)
+        self.wifi_edit = QLineEdit()
+        self.wifi_edit.setPlaceholderText(
+            "Client: leave blank to auto-discover; server: blank = all interfaces")
+        self.wifi_port_edit = QLineEdit()
+        self.wifi_port_edit.setPlaceholderText("24801")
+        self.wifi_port_edit.setMaximumWidth(110)
+        self.wifi_local_label = QLabel(
+            f"This machine's IPv4 address: {local_lan_ip() or 'unavailable'}")
+        self.wifi_local_label.setObjectName("Faint")
+        self.wifi_local_label.setWordWrap(True)
+        lay.addWidget(QLabel("RFCOMM channel"), 0, 0)
+        lay.addWidget(self.channel_combo, 0, 1)
+        lay.addWidget(QLabel("Link mode"), 1, 0)
+        lay.addWidget(self.transport_combo, 1, 1)
+        lay.addWidget(QLabel("Wi-Fi peer"), 2, 0)
+        lay.addWidget(self.wifi_edit, 2, 1)
+        lay.addWidget(QLabel("Wi-Fi port"), 3, 0)
+        lay.addWidget(self.wifi_port_edit, 3, 1)
+        lay.addWidget(self.wifi_local_label, 4, 0, 1, 2)
+        note = QLabel("Bluetooth + Wi-Fi sends every event over both carriers; "
+                      "a lost carrier is reattached automatically. On the "
+                      "client, a blank Wi-Fi peer is learned from Bluetooth.")
+        note.setObjectName("Faint")
+        note.setWordWrap(True)
+        lay.addWidget(note, 5, 0, 1, 2)
+        lay.setRowStretch(6, 1)
+        return page
+
+    def _screen_tab(self) -> QWidget:
+        page = QWidget()
+        lay = QGridLayout(page)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setVerticalSpacing(8)
+        lay.setHorizontalSpacing(8)
+        self.screen_edit = QLineEdit()
+        self.screen_edit.setPlaceholderText("e.g. 1920x1080")
+        self.screen_edit.setMinimumWidth(110)
+        self.edge_combo = QComboBox()
+        for key, (label, _delay, _push) in EDGE_PRESETS.items():
+            self.edge_combo.addItem(label, key)
+        self.edge_combo.setToolTip(
+            "How deliberate an edge crossing must be: pushed past the edge and "
+            "held briefly before switching.")
+        lay.addWidget(QLabel("This screen"), 0, 0)
+        lay.addWidget(self.screen_edit, 0, 1)
+        lay.addWidget(QLabel("Edge resistance"), 1, 0)
+        lay.addWidget(self.edge_combo, 1, 1)
+        edge_note = QLabel("Edge switching waits for a deliberate push and a "
+                           "brief hold. Firm push avoids accidents near screen "
+                           "borders; Instant restores immediate switching.")
+        edge_note.setObjectName("Faint")
+        edge_note.setWordWrap(True)
+        lay.addWidget(edge_note, 2, 0, 1, 2)
+        lay.setRowStretch(3, 1)
+        return page
+
+    def _theme_picked(self, value: str) -> None:
+        self.themeChanged.emit(value)
+        self.changed.emit()
+
+    def refresh_devices(self) -> None:
+        try:
+            rows = list(list_devices())
+        except Exception:
+            rows = []
+        for combo, kind in ((self.kbd_combo, "keyboard"),
+                            (self.mouse_combo, "mouse")):
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItem("Auto-detect", None)
+            for path, name, k in rows:
+                if k == kind:
+                    combo.addItem(f"{name}  —  {path}", path)
+            combo.blockSignals(False)
+
+    def load(self, settings: QSettings) -> None:
+        self.autostart_check.setChecked(_autostart_enabled())
+        self.close_check.setChecked(bool(settings.value("close_to_tray", True, type=bool)))
+        self.minimize_check.setChecked(
+            bool(settings.value("minimize_to_tray", True, type=bool)))
+        self.start_minimized_check.setChecked(
+            bool(settings.value("start_minimized", False, type=bool)))
+        theme = str(settings.value("theme", "dark"))
+        self.theme_combo.set_value(theme if theme in ("dark", "light") else "dark")
+
+        channel = settings.value("channel", 12, type=int)
+        idx = self.channel_combo.findData(channel)
+        if idx >= 0:
+            self.channel_combo.setCurrentIndex(idx)
+        mode = str(settings.value("transport_mode", "bt"))
+        idx = self.transport_combo.findData(mode)
+        if idx < 0:
+            idx = self.transport_combo.findData("bt")
+        self.transport_combo.setCurrentIndex(max(0, idx))
+
+        legacy_wifi = str(settings.value("wifi_peer", ""))
+        connect_host = str(settings.value("wifi_peer_connect", legacy_wifi))
+        bind_host = str(settings.value("wifi_bind_host", ""))
+        self._wifi_connect_host = connect_host
+        self._wifi_bind_host = bind_host
+        role = str(settings.value("role", "serve"))
+        self.wifi_edit.setText(connect_host if role == "connect" else bind_host)
+        self.wifi_port_edit.setText(
+            str(settings.value("wifi_port", DEFAULT_WIFI_PORT)))
+
+        saved_screen = str(settings.value("screen", ""))
+        if saved_screen:
+            self.screen_edit.setText(saved_screen)
+        else:
+            detected = detect_screen()
+            if detected:
+                self.screen_edit.setText(f"{detected[0]}x{detected[1]}")
+
+        saved_edge = str(settings.value("edge_preset", "balanced"))
+        idx = self.edge_combo.findData(saved_edge)
+        if idx < 0:
+            idx = self.edge_combo.findData("balanced")
+        self.edge_combo.setCurrentIndex(max(0, idx))
+
+        self.refresh_devices()
+        saved_kbd = str(settings.value("keyboard", ""))
+        saved_mouse = str(settings.value("mouse", ""))
+        for combo, saved in ((self.kbd_combo, saved_kbd),
+                             (self.mouse_combo, saved_mouse)):
+            if saved:
+                idx = combo.findData(saved)
+                if idx >= 0:
+                    combo.setCurrentIndex(idx)
+
+    def save(self, settings: QSettings) -> None:
+        current_wifi = self.wifi_edit.text().strip()
+        settings.setValue("theme", self.theme_combo.value() or "dark")
+        settings.setValue("close_to_tray", self.close_check.isChecked())
+        settings.setValue("minimize_to_tray", self.minimize_check.isChecked())
+        settings.setValue("start_minimized", self.start_minimized_check.isChecked())
+        settings.setValue("channel", self.channel_combo.currentData())
+        settings.setValue("transport_mode", self.transport_combo.currentData() or "bt")
+        settings.setValue("wifi_peer", current_wifi)
+        settings.setValue("wifi_peer_connect", self._wifi_connect_host)
+        settings.setValue("wifi_bind_host", self._wifi_bind_host)
+        settings.setValue("wifi_port", self.wifi_port_edit.text().strip())
+        settings.setValue("screen", self.screen_edit.text().strip())
+        settings.setValue("edge_preset", self.edge_combo.currentData() or "balanced")
+        settings.setValue("keyboard", self.kbd_combo.currentData() or "")
+        settings.setValue("mouse", self.mouse_combo.currentData() or "")
 
 
 # --------------------------------------------------------------------------- #
@@ -890,14 +1418,33 @@ class MainWindow(QMainWindow):
         self._wifi_connect_host = ""
         self._wifi_bind_host = ""
         self._last_role: str | None = None
+        self._force_quit = False
+        self._start_minimized = False
+        self.tray: QSystemTrayIcon | None = None
+
+        theme = str(QSettings("btkvm", "gui").value("theme", "dark"))
+        set_theme(theme != "light")
 
         self._build_ui()
+        self.prefs = PreferencesDialog(self)
+        self.kbd_combo = self.prefs.kbd_combo
+        self.mouse_combo = self.prefs.mouse_combo
+        self.channel_combo = self.prefs.channel_combo
+        self.screen_edit = self.prefs.screen_edit
+        self.edge_combo = self.prefs.edge_combo
+        self.transport_combo = self.prefs.transport_combo
+        self.wifi_edit = self.prefs.wifi_edit
+        self.wifi_port_edit = self.prefs.wifi_port_edit
+        self.wifi_local_label = self.prefs.wifi_local_label
+        self.prefs.changed.connect(self._update_placement_visual)
+        self.prefs.themeChanged.connect(self._apply_theme)
+
         self._restore_settings()
         self._refresh_peers(select_saved=True)
-        self._refresh_devices()
         self._update_placement_visual()
         self._update_bt_status()
         self._set_phase("idle")
+        self._refresh_tray()
 
         self._bt_timer = QTimer(self)
         self._bt_timer.timeout.connect(self._update_bt_status)
@@ -943,6 +1490,26 @@ class MainWindow(QMainWindow):
         header.addStretch(1)
         self.bt_pill = Pill("Bluetooth", FAINT)
         header.addWidget(self.bt_pill)
+        self.menu_btn = QToolButton()
+        self.menu_btn.setObjectName("MenuButton")
+        self.menu_btn.setText("☰")
+        self.menu_btn.setCursor(Qt.PointingHandCursor)
+        self.menu_btn.setToolTip("Menu")
+        self.menu = QMenu(self)
+        self.act_show = self.menu.addAction("Show window")
+        self.act_start_stop = self.menu.addAction("Start sharing")
+        self.act_start_stop.triggered.connect(self._start_stop_from_menu)
+        self.menu.addSeparator()
+        self.act_prefs = self.menu.addAction("Preferences…")
+        self.menu.addSeparator()
+        self.act_quit = self.menu.addAction("Quit")
+        self.act_show.triggered.connect(self._show_window)
+        self.act_prefs.triggered.connect(self._open_preferences)
+        self.act_quit.triggered.connect(self._quit_app)
+        self.menu_btn.clicked.connect(
+            lambda: self.menu.exec(self.menu_btn.mapToGlobal(
+                QPointF(0, self.menu_btn.height()).toPoint())))
+        header.addWidget(self.menu_btn)
         outer.addLayout(header)
 
         body = QHBoxLayout()
@@ -1030,105 +1597,7 @@ class MainWindow(QMainWindow):
         self.placement_hint.setObjectName("Faint")
         self.placement_hint.setWordWrap(True)
         lay.addWidget(self.placement_hint)
-
-        # Advanced disclosure
-        self.advanced_btn = QToolButton()
-        self.advanced_btn.setObjectName("Disclosure")
-        self.advanced_btn.setText("▸  Advanced settings")
-        self.advanced_btn.setCursor(Qt.PointingHandCursor)
-        self.advanced_btn.setCheckable(True)
-        self.advanced_btn.clicked.connect(self._toggle_advanced)
-        lay.addWidget(self.advanced_btn)
-
-        self.advanced = QFrame()
-        self.advanced.setObjectName("CardSoft")
-        adv = QGridLayout(self.advanced)
-        adv.setContentsMargins(12, 10, 12, 10)
-        adv.setHorizontalSpacing(8)
-        adv.setVerticalSpacing(8)
-        self.kbd_combo = QComboBox()
-        self.mouse_combo = QComboBox()
-        self.channel_combo = QComboBox()
-        self.edge_combo = QComboBox()
-        self.transport_combo = QComboBox()
-        for value, text in (("bt", "Bluetooth only"),
-                            ("both", "Bluetooth + Wi-Fi"),
-                            ("wifi", "Wi-Fi only")):
-            self.transport_combo.addItem(text, value)
-        self.wifi_edit = QLineEdit()
-        self.wifi_edit.setPlaceholderText(
-            "Client: leave blank to auto-discover; server: blank = all interfaces")
-        self.wifi_edit.setMinimumWidth(160)
-        self.wifi_edit.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.wifi_port_edit = QLineEdit()
-        self.wifi_port_edit.setPlaceholderText("24801")
-        self.wifi_port_edit.setMinimumWidth(72)
-        self.wifi_port_edit.setMaximumWidth(110)
-        for combo in (self.kbd_combo, self.mouse_combo):
-            combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-            combo.setMinimumContentsLength(8)
-            combo.setMinimumWidth(96)
-            combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.channel_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.transport_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        for ch in range(1, 31):
-            self.channel_combo.addItem(f"Channel {ch}", ch)
-        self.screen_edit = QLineEdit()
-        self.screen_edit.setPlaceholderText("e.g. 1920x1080")
-        self.screen_edit.setMinimumWidth(96)
-        self.screen_edit.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.screen_edit.textChanged.connect(self._on_screen_changed)
-        self.edge_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        for key, (label, _delay, _push) in EDGE_PRESETS.items():
-            self.edge_combo.addItem(label, key)
-        self.edge_combo.setToolTip(
-            "How deliberate an edge crossing must be: the pointer has to be "
-            "pushed past the edge and held there briefly before control switches.")
-        adv.setColumnStretch(1, 1)
-        adv.setColumnStretch(3, 1)
-        adv.addWidget(QLabel("Keyboard"), 0, 0)
-        adv.addWidget(self.kbd_combo, 0, 1)
-        adv.addWidget(QLabel("Mouse / touchpad"), 0, 2)
-        adv.addWidget(self.mouse_combo, 0, 3)
-        adv.addWidget(QLabel("RFCOMM channel"), 1, 0)
-        adv.addWidget(self.channel_combo, 1, 1)
-        adv.addWidget(QLabel("This screen"), 1, 2)
-        adv.addWidget(self.screen_edit, 1, 3)
-        adv.addWidget(QLabel("Edge resistance"), 2, 0)
-        adv.addWidget(self.edge_combo, 2, 1)
-        refresh_dev = QPushButton("Rescan input devices")
-        refresh_dev.setCursor(Qt.PointingHandCursor)
-        refresh_dev.clicked.connect(self._refresh_devices)
-        adv.addWidget(refresh_dev, 2, 2, 1, 2)
-        adv.addWidget(QLabel("Link mode"), 3, 0)
-        adv.addWidget(self.transport_combo, 3, 1)
-        adv.addWidget(QLabel("Wi-Fi port"), 3, 2)
-        adv.addWidget(self.wifi_port_edit, 3, 3)
-        adv.addWidget(QLabel("Wi-Fi peer"), 4, 0)
-        adv.addWidget(self.wifi_edit, 4, 1, 1, 3)
-        self.wifi_local_label = QLabel(
-            f"This machine's IPv4 address: {local_lan_ip() or 'unavailable'}")
-        self.wifi_local_label.setObjectName("Faint")
-        self.wifi_local_label.setWordWrap(True)
-        adv.addWidget(self.wifi_local_label, 5, 0, 1, 4)
-        edge_note = QLabel("Edge switching waits for a deliberate push and a "
-                           "brief hold. Choose Firm push if you often work near "
-                           "screen borders; Instant restores immediate switching.")
-        edge_note.setObjectName("Faint")
-        edge_note.setWordWrap(True)
-        adv.addWidget(edge_note, 6, 0, 1, 4)
-        link_note = QLabel(
-            "Bluetooth + Wi-Fi sends every input event over both links at once. "
-            "The first copy wins, so a busy Wi-Fi network or a Bluetooth "
-            "headset can no longer stall the other path. On the waiting "
-            "computer, leave Wi-Fi peer blank to listen on all interfaces. On "
-            "the connecting computer, leave it blank to learn the server's "
-            "address over Bluetooth automatically.")
-        link_note.setObjectName("Faint")
-        link_note.setWordWrap(True)
-        adv.addWidget(link_note, 7, 0, 1, 4)
-        self.advanced.setVisible(False)
-        lay.addWidget(self.advanced)
+        self.link.placementChanged.connect(self._on_placement_drag)
 
         self.error_label = QLabel("")
         self.error_label.setObjectName("Error")
@@ -1287,11 +1756,11 @@ class MainWindow(QMainWindow):
             "Push firmly past the shared edge and hold briefly to switch screens.",
             "Ctrl+Alt+Q (or the handover button) hands control over or takes it back.",
             "With a screen layout set, cross back over the shared edge to return control.",
-            "Advanced settings → Link mode can add Wi-Fi as a second carrier.",
+            "☰ menu → Preferences lets you add Wi-Fi as a second carrier.",
         ):
             lab = QLabel(f"<span style='color:{ACCENT}'>●</span>&nbsp;&nbsp;{text}")
             lab.setWordWrap(True)
-            lab.setStyleSheet("font-size: 11.5px; color: #b9c1d1;")
+            lab.setStyleSheet(f"font-size: 11.5px; color: {MUTED};")
             lay.addWidget(lab)
         return card
 
@@ -1307,44 +1776,9 @@ class MainWindow(QMainWindow):
             placement = "off"
         self.placement_seg.set_value(placement)
 
-        channel = self.settings.value("channel", 12, type=int)
-        idx = self.channel_combo.findData(channel)
-        if idx >= 0:
-            self.channel_combo.setCurrentIndex(idx)
-
-        saved_screen = str(self.settings.value("screen", ""))
-        if saved_screen:
-            self.screen_edit.setText(saved_screen)
-        else:
-            detected = detect_screen()
-            if detected:
-                self.screen_edit.setText(f"{detected[0]}x{detected[1]}")
-
-        saved_edge = str(self.settings.value("edge_preset", "balanced"))
-        preset_idx = self.edge_combo.findData(saved_edge)
-        if preset_idx < 0:
-            preset_idx = self.edge_combo.findData("balanced")
-        self.edge_combo.setCurrentIndex(max(0, preset_idx))
-
-        mode = str(self.settings.value("transport_mode", "bt"))
-        mode_idx = self.transport_combo.findData(mode)
-        if mode_idx < 0:
-            mode_idx = self.transport_combo.findData("bt")
-        self.transport_combo.setCurrentIndex(max(0, mode_idx))
-        legacy_wifi = str(self.settings.value("wifi_peer", ""))
-        self._wifi_connect_host = str(
-            self.settings.value("wifi_peer_connect", legacy_wifi))
-        self._wifi_bind_host = str(self.settings.value("wifi_bind_host", ""))
-        self.wifi_edit.setText(
-            self._wifi_connect_host if role == "connect"
-            else self._wifi_bind_host)
-        self.wifi_port_edit.setText(
-            str(self.settings.value("wifi_port", DEFAULT_WIFI_PORT)))
-
-        saved_kbd = str(self.settings.value("keyboard", ""))
-        saved_mouse = str(self.settings.value("mouse", ""))
-        self._saved_kbd = saved_kbd
-        self._saved_mouse = saved_mouse
+        self.prefs.load(self.settings)
+        self._wifi_connect_host = self.prefs._wifi_connect_host
+        self._wifi_bind_host = self.prefs._wifi_bind_host
         self._saved_peer = str(self.settings.value("peer", ""))
 
         geo = self.settings.value("geometry")
@@ -1357,24 +1791,16 @@ class MainWindow(QMainWindow):
     def _save_settings(self) -> None:
         self.settings.setValue("role", self.role_seg.value())
         self.settings.setValue("placement", self.placement_seg.value())
-        self.settings.setValue("channel", self.channel_combo.currentData())
-        self.settings.setValue("edge_preset",
-                               self.edge_combo.currentData() or "balanced")
+        self.settings.setValue("peer", self.peer_combo.currentData() or "")
         current_wifi = self.wifi_edit.text().strip()
         if self._last_role == "connect":
             self._wifi_connect_host = current_wifi
         elif self._last_role == "serve":
             self._wifi_bind_host = current_wifi
-        self.settings.setValue("transport_mode",
-                               self.transport_combo.currentData() or "bt")
-        self.settings.setValue("wifi_peer", current_wifi)
-        self.settings.setValue("wifi_peer_connect", self._wifi_connect_host)
-        self.settings.setValue("wifi_bind_host", self._wifi_bind_host)
-        self.settings.setValue("wifi_port", self.wifi_port_edit.text().strip())
-        self.settings.setValue("screen", self.screen_edit.text().strip())
-        self.settings.setValue("peer", self.peer_combo.currentData() or "")
-        self.settings.setValue("keyboard", self.kbd_combo.currentData() or "")
-        self.settings.setValue("mouse", self.mouse_combo.currentData() or "")
+        if hasattr(self, "prefs"):
+            self.prefs._wifi_connect_host = self._wifi_connect_host
+            self.prefs._wifi_bind_host = self._wifi_bind_host
+            self.prefs.save(self.settings)
 
     def _edge_tuning(self) -> tuple[int, int]:
         preset = EDGE_PRESETS.get(str(self.edge_combo.currentData() or ""))
@@ -1453,21 +1879,15 @@ class MainWindow(QMainWindow):
         self._on_peer_changed(self.peer_combo.currentIndex())
 
     def _refresh_devices(self) -> None:
-        try:
-            rows = list(list_devices())
-        except Exception:
-            rows = []
-        for combo, kind, saved in ((self.kbd_combo, "keyboard", self._saved_kbd),
-                                   (self.mouse_combo, "mouse", self._saved_mouse)):
-            combo.blockSignals(True)
-            combo.clear()
-            combo.addItem("Auto-detect", None)
-            for path, name, k in rows:
-                if k == kind:
-                    combo.addItem(f"{name}  —  {path}", path)
-            idx = combo.findData(saved) if saved else 0
-            combo.setCurrentIndex(idx if idx >= 0 else 0)
-            combo.blockSignals(False)
+        self.prefs.refresh_devices()
+        saved_kbd = str(self.settings.value("keyboard", ""))
+        saved_mouse = str(self.settings.value("mouse", ""))
+        for combo, saved in ((self.kbd_combo, saved_kbd),
+                             (self.mouse_combo, saved_mouse)):
+            if saved:
+                idx = combo.findData(saved)
+                if idx >= 0:
+                    combo.setCurrentIndex(idx)
 
     def _peer_mac(self) -> str:
         data = self.peer_combo.currentData()
@@ -1583,6 +2003,9 @@ class MainWindow(QMainWindow):
                 self._wifi_connect_host if role == "connect"
                 else self._wifi_bind_host)
         self._last_role = role
+        if hasattr(self, "prefs"):
+            self.prefs._wifi_connect_host = self._wifi_connect_host
+            self.prefs._wifi_bind_host = self._wifi_bind_host
         if save:
             self._save_settings()
         if role == "serve":
@@ -1596,6 +2019,21 @@ class MainWindow(QMainWindow):
             self._save_settings()
         self._update_placement_visual()
 
+    def _on_placement_drag(self, placement: str) -> None:
+        self.placement_seg.set_value(placement)
+        self._on_placement_changed(placement)
+
+    def _apply_theme(self, value: str) -> None:
+        set_theme(value != "light")
+        app = QApplication.instance()
+        if app is not None:
+            app.setStyleSheet(STYLE)
+        self.update()
+        if hasattr(self, "prefs"):
+            self._update_placement_visual()
+            self._set_phase(self.phase)
+            self._on_state(self.control_state)
+
     def _on_screen_changed(self, _text: str) -> None:
         self._update_placement_visual()
 
@@ -1605,9 +2043,7 @@ class MainWindow(QMainWindow):
         self._update_bt_status()
 
     def _toggle_advanced(self) -> None:
-        self.advanced.setVisible(self.advanced_btn.isChecked())
-        self.advanced_btn.setText(("▾  Advanced settings" if self.advanced_btn.isChecked()
-                                   else "▸  Advanced settings"))
+        """Removed: settings now live in the Preferences dialog (☰ menu)."""
 
     def _update_placement_visual(self) -> None:
         placement = self.placement_seg.value() or "off"
@@ -1615,8 +2051,15 @@ class MainWindow(QMainWindow):
         screen = parse_size(self.screen_edit.text()) or detect_screen() or (1920, 1080)
         peer_size = (self.peer_w, self.peer_h) if self.peer_w and self.peer_h else None
         self.link.set_data(placement, peer, screen, peer_size, active=False)
+        side = None
+        if self.phase == "active":
+            if self.control_state == "sending":
+                side = "local"
+            elif self.control_state == "receiving":
+                side = "peer"
         self.session_link.set_data(placement, peer, screen, peer_size,
-                                   active=self.phase == "active")
+                                   active=self.phase == "active",
+                                   active_side=side)
         edge = _edge_for_placement(placement)
         if placement == "off":
             hint = "Edge switching is off — use Ctrl+Alt+Q to hand control over."
@@ -1688,6 +2131,7 @@ class MainWindow(QMainWindow):
             self.status_dot.set_color(RED)
             self.status_title.setText("Could not start")
             self.status_detail.setText(detail or "Check the message and try again.")
+        self._refresh_tray()
 
     def _on_phase(self, phase: str, detail: str) -> None:
         self._set_phase(phase, detail)
@@ -1753,6 +2197,8 @@ class MainWindow(QMainWindow):
             self.handover_btn.setEnabled(True)
             self.status_dot.set_color(AMBER, pulse=True)
             self.status_title.setText(f"{peer} is in control")
+        self._update_placement_visual()
+        self._refresh_tray()
 
     def _on_rtt(self, ms: int) -> None:
         color = GREEN if ms < 20 else AMBER if ms < 60 else RED
@@ -1778,6 +2224,7 @@ class MainWindow(QMainWindow):
         self.latency_pill.set("RTT —", FAINT)
         self.path_pill.set("Link —", FAINT)
         self.start_btn.setEnabled(True)
+        self._refresh_tray()
 
     # -- actions ------------------------------------------------------------
     def _start(self) -> None:
@@ -1865,9 +2312,91 @@ class MainWindow(QMainWindow):
         self.error_label.setVisible(True)
         self.stack.setCurrentIndex(0)
 
+    # -- tray / menu --------------------------------------------------------
+    def setup_tray(self) -> None:
+        if self.tray is not None or not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        icon_path = Path(__file__).resolve().parent.parent / "assets" / "btkvm.svg"
+        if not icon_path.exists():
+            return
+        self.tray = QSystemTrayIcon(QIcon(str(icon_path)))
+        tray_menu = QMenu(self)
+        for action in (self.act_show, self.act_start_stop, self.act_prefs):
+            tray_menu.addAction(action)
+        tray_menu.addSeparator()
+        tray_menu.addAction(self.act_quit)
+        self.tray.setContextMenu(tray_menu)
+        self.tray.setToolTip(APP_NAME)
+        self.tray.activated.connect(self._tray_activated)
+        self.tray.show()
+        self._refresh_tray()
+
+    def _tray_activated(self, reason) -> None:
+        if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
+            self._show_window()
+
+    def _show_window(self) -> None:
+        self.showNormal()
+        self.activateWindow()
+        self.raise_()
+
+    def _refresh_tray(self) -> None:
+        if self.tray is None:
+            return
+        active = self.runner is not None and self.phase not in ("idle", "error")
+        self.act_start_stop.setText("Stop sharing" if active else "Start sharing")
+        self.act_start_stop.setEnabled(True)
+        if self.control_state == "sending":
+            status = f"Controlling {self.peer_name or 'peer'}"
+        elif self.control_state == "receiving":
+            status = f"{self.peer_name or 'Peer'} is in control"
+        elif self.phase == "active":
+            status = "Session active"
+        elif self.phase in ("waiting", "connecting", "reconnecting"):
+            status = self.status_title.text()
+        else:
+            status = self.status_title.text()
+        self.tray.setToolTip(f"{APP_NAME} — {status}")
+
+    def _start_stop_from_menu(self) -> None:
+        if self.runner is None:
+            self._show_window()
+            self._start()
+        else:
+            self._stop()
+
+    def _open_preferences(self) -> None:
+        self._show_window()
+        if self.prefs.exec():
+            self._save_settings()
+            self._refresh_devices()
+            self._update_placement_visual()
+            self._refresh_tray()
+
+    def _quit_app(self) -> None:
+        self._force_quit = True
+        self.close()
+
+    def changeEvent(self, event) -> None:
+        if (event.type() == QEvent.Type.WindowStateChange and self.isMinimized()
+                and self.tray is not None
+                and getattr(self, "prefs", None) is not None
+                and self.prefs.minimize_check.isChecked()):
+            QTimer.singleShot(0, self.hide)
+        super().changeEvent(event)
+
     def closeEvent(self, event) -> None:
         self._save_settings()
         self.settings.setValue("geometry", self.saveGeometry())
+        if (self.tray is not None
+                and self.prefs.close_check.isChecked()
+                and not self._force_quit):
+            event.ignore()
+            self.hide()
+            if self.tray is not None:
+                self.tray.showMessage(
+                    APP_NAME, "Still running in the tray.", QSystemTrayIcon.Information, 2000)
+            return
         if self.runner is not None:
             self.runner.stop()
             self.runner.thread.join(timeout=1.2)
@@ -1877,15 +2406,7 @@ class MainWindow(QMainWindow):
 # --------------------------------------------------------------------------- #
 # Entry point
 # --------------------------------------------------------------------------- #
-def main(argv: list[str] | None = None) -> int:
-    argv = list(sys.argv if argv is None else argv)
-    app = QApplication(argv)
-    app.setApplicationName(APP_NAME)
-    app.setApplicationDisplayName(APP_NAME)
-    app.setOrganizationName("btkvm")
-    app.setStyle("Fusion")
-
-    # Dark palette avoids white flashes in native widgets.
+def _palette():
     from PySide6.QtGui import QPalette
     pal = QPalette()
     pal.setColor(QPalette.Window, QColor(BG))
@@ -1896,7 +2417,18 @@ def main(argv: list[str] | None = None) -> int:
     pal.setColor(QPalette.ButtonText, QColor(TEXT))
     pal.setColor(QPalette.Highlight, QColor(ACCENT))
     pal.setColor(QPalette.HighlightedText, QColor("white"))
-    app.setPalette(pal)
+    return pal
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv if argv is None else argv)
+    hidden = "--hidden" in argv
+    app = QApplication(argv)
+    app.setApplicationName(APP_NAME)
+    app.setApplicationDisplayName(APP_NAME)
+    app.setOrganizationName("btkvm")
+    app.setStyle("Fusion")
+    app.setPalette(_palette())
 
     icon_path = Path(__file__).resolve().parent.parent / "assets" / "btkvm.svg"
     if icon_path.exists():
@@ -1904,18 +2436,24 @@ def main(argv: list[str] | None = None) -> int:
 
     app.setStyleSheet(STYLE)
     win = MainWindow()
+    app.setPalette(_palette())
+    app.setStyleSheet(STYLE)
+    win.setup_tray()
     win.show()
+    if hidden and win.tray is not None:
+        win.hide()
 
-    # Optional screenshot mode for docs / headless smoke tests.
     if "--screenshot" in argv:
-        out = argv[argv.index("--screenshot") + 1] if len(argv) > argv.index("--screenshot") + 1 else "btkvm-gui.png"
+        out = (argv[argv.index("--screenshot") + 1]
+               if len(argv) > argv.index("--screenshot") + 1
+               else "btkvm-gui.png")
+
         def snap():
             win.grab().save(out)
             app.quit()
+
         QTimer.singleShot(600, snap)
 
     return app.exec()
 
 
-if __name__ == "__main__":
-    raise SystemExit(main())

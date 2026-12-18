@@ -27,6 +27,8 @@ def build_parser() -> argparse.ArgumentParser:
     gp = sub.add_parser("gui", help="open the desktop GUI")
     gp.add_argument("--screenshot", metavar="PATH",
                     help="render the window to PATH and exit (testing)")
+    gp.add_argument("--hidden", action="store_true",
+                    help="start hidden in the system tray (used by autostart)")
 
     def add_common(sp: argparse.ArgumentParser) -> None:
         sp.add_argument("--channel", type=int, default=12,
@@ -329,6 +331,8 @@ def main(argv: list[str] | None = None) -> int:
         gui_argv = ["btkvm-gui"]
         if args.screenshot:
             gui_argv += ["--screenshot", args.screenshot]
+        if getattr(args, "hidden", False):
+            gui_argv += ["--hidden"]
         return gui.main(gui_argv)
     if args.cmd == "serve":
         return cmd_serve(args)

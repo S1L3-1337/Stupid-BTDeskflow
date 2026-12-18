@@ -132,7 +132,7 @@ doesn't appear immediately, run `kbuildsycoca6` or log out and back in.
    back. With a **Screen layout** set, handover enters at the shared edge, so
    moving the pointer back across that edge returns control automatically —
    no extra click needed.
-6. Expand **Advanced settings** to override the detected keyboard/mouse, the
+6. Open **☰ → Preferences** to override the detected keyboard/mouse, the
    RFCOMM channel (default 12; use another free channel if a channel is busy),
    this screen's resolution, **Edge resistance** (how deliberate an edge
    crossing has to be — see below), or the Wi-Fi link settings described
@@ -141,9 +141,9 @@ doesn't appear immediately, run `kbuildsycoca6` or log out and back in.
    mode**, **Wi-Fi peer**, **Wi-Fi port** and window geometry are saved with
    `QSettings` for next time.
 
-### Bluetooth + Wi-Fi (Advanced settings)
+### Bluetooth + Wi-Fi (Preferences)
 
-Under **Advanced settings → Link mode**, choose:
+Under **Preferences → Link mode**, choose:
 
 - **Bluetooth only** — the default; uses RFCOMM only.
 - **Bluetooth + Wi-Fi** — sends every input frame over both carriers at once
@@ -162,7 +162,7 @@ For **Bluetooth + Wi-Fi** or **Wi-Fi only**:
   `192.168.1.50`) only if you want to pin it or use **Wi-Fi only**. You can
   append `:PORT` there to override the port.
 - **This machine's IPv4 address** is shown under the Wi-Fi fields in
-  **Advanced settings**, and the server also logs the reachable address/port
+  **Preferences**, and the server also logs the reachable address/port
   (`peer can use …`) when it starts.
 - Keep **Wi-Fi port** at the default **24801** (or another free port), and use
   the **same Link mode and Wi-Fi port on both sides**.
@@ -194,6 +194,28 @@ active carriers (for example `Bluetooth + Wi-Fi`).
 
 Closing the window or pressing **Stop sharing** closes the link and removes the
 virtual input devices from the other machine.
+
+### Tray, themes, autostart and layout extras
+
+- **System tray:** btkvm lives in the tray while sharing. Closing the window
+  hides it (the session keeps running); the tray menu and hamburger menu can
+  Show, Start/Stop sharing, open Preferences or Quit. Minimizing also hides to
+  the tray when enabled.
+- **Hamburger menu (☰):** the header button has Show, Start/Stop, Preferences
+  and Quit.
+- **Preferences:** devices, channel, screen, edge
+  resistance, link/Bluetooth + Wi-Fi settings, theme, tray behaviour and
+  autostart.
+- **Theme:** Dark and Light are available in Preferences → Appearance and
+  apply immediately.
+- **Start at login:** in Preferences → General, enable autostart to create
+  `~/.config/autostart/btkvm.desktop`; btkvm then starts hidden in the tray.
+  You can also pass `gui --hidden` manually.
+- **Drag to rearrange:** on the setup page, drag either monitor in the
+  two-computer diagram to choose Left/Right/Above/Below/Off instead of using
+  only the buttons.
+- **Active machine:** during a session the diagram highlights which machine
+  currently has the keyboard/mouse (a glowing monitor with “ACTIVE”).
 
 For documentation/CI you can render the window without a display:
 
@@ -313,7 +335,7 @@ must be pushed at least **60 raw pointer counts** past the edge **and** stay
 there for **140 ms**. Backing inside the screen or reducing the push cancels a
 pending switch; continuing to press against the edge builds pressure.
 
-In the GUI, choose **Advanced settings → Edge resistance**:
+In the GUI, choose **Preferences → Screen & edge**:
 
 | Preset | Push | Hold | Feel |
 |---|---|---|---|
@@ -385,7 +407,7 @@ python3 -m btkvm connect <LEFT_MACHINE_BT_MAC> --screen 2560x1440 --edge left
 
 In the GUI, the equivalent setup is **Left** on the left-hand machine and
 **Right** on the right-hand machine. Resolutions above are examples; omit
-`--screen` to auto-detect, or set them in the GUI's **Advanced settings**.
+`--screen` to auto-detect, or set them in the GUI's **Preferences**.
 
 ---
 
@@ -483,7 +505,7 @@ shows the peer as paired, trusted and connected.
 
 **GUI error: `That RFCOMM channel is already in use`**
 Another RFCOMM service (or a stale btkvm instance) is already bound to that
-channel. Open **Advanced settings** and pick another channel (e.g. 14), and
+channel. Open **Preferences** and pick another channel (e.g. 14), and
 use the same channel on both machines. Some BlueZ profiles and adapters occupy
 specific channels, so prefer 12, 14 or 15.
 
@@ -521,20 +543,20 @@ carriers are only retried from scratch once the last one drops.
 
 **Wi-Fi port busy (`Address already in use`) or cannot bind**
 Another btkvm instance (or another service) is already using TCP 24801. Stop
-the stale instance, or pick a different free port in **Advanced settings →
+the stale instance, or pick a different free port in **Preferences →
 Wi-Fi port** / `--wifi-listen` on the server and pass the same port on the
 client (`--wifi HOST:PORT`). Ports below 1024 need root/CAP_NET_BIND_SERVICE;
 prefer 24801 or another high port.
 
 **GUI is connected but no keyboard/mouse arrives on the remote machine**
-Open **Advanced settings** and choose the correct physical keyboard and mouse
+Open **Preferences** and choose the correct physical keyboard and mouse
 explicitly (see `python3 -m btkvm list`). Also make sure the session is in the
 state that should receive input: the sender's status should say it is
 controlling the other machine (click the handover button or press
 `Ctrl+Alt+Q` to give it control).
 
 **Pointer switches screens accidentally near an edge**
-Raise **Advanced settings → Edge resistance** to **Firm push** (or pass a
+Raise **Preferences → Screen & edge** to **Firm push** (or pass a
 larger `--edge-push` / `--edge-delay-ms` on both machines). Default switching
 requires a 60-count push past the edge held for 140 ms, so a brief brush
 against a scrollbar or dock should not switch. Make sure the Screen layout /
@@ -615,7 +637,7 @@ Install the evdev bindings (e.g. `sudo dnf install python3-evdev` or
 **`could not find a keyboard/mouse device` or `list` shows unreadable**
 Install the udev rule (or run as root), and check `python3 -m btkvm list`.
 Pass `--keyboard`/`--mouse` explicitly if needed, or pick them in the GUI's
-**Advanced settings**.
+**Preferences**.
 
 **Screen size wrong / `could not detect screen size`**
 Pass `--screen WxH` (or set **This screen** in the GUI's **Advanced
