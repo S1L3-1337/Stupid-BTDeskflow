@@ -1,0 +1,1799 @@
+"""Modern Qt (PySide6) desktop UI for btkvm.
+
+Run with:  python3 -m btkvm gui
+"""
+from __future__ import annotations
+
+import errno
+import math
+import re
+import socket
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+from PySide6.QtCore import (
+    QPointF, QRectF, QSettings, Qt, QTimer, Signal, QObject,
+)
+from PySide6.QtGui import (
+    QColor, QFont, QIcon, QLinearGradient, QPainter, QPen,
+)
+from PySide6.QtWidgets import (
+    QApplication, QButtonGroup, QComboBox, QFrame,
+    QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QPlainTextEdit,
+    QPushButton, QScrollArea, QSizePolicy, QStackedWidget, QToolButton,
+    QVBoxLayout, QWidget,
+)
+
+from . import proto, transport
+from .edge import DEFAULT_EDGE_DELAY_MS, DEFAULT_EDGE_PUSH, EDGE_PRESETS
+from .input_linux import InputSetupError, LocalInput, VirtualInput, list_devices
+from .node import Node
+from .screen import detect_screen, parse_size
+from .session import handshake, make_info
+
+APP_NAME = "btkvm"
+APP_TAGLINE = "Keyboard & mouse sharing over Bluetooth"
+
+# --------------------------------------------------------------------------- #
+# Palette / stylesheet
+# --------------------------------------------------------------------------- #
+BG = "#0b0d13"
+CARD = "#11141c"
+CARD_2 = "#0d1017"
+BORDER = "#232a39"
+TEXT = "#eef1f8"
+MUTED = "#8b94a8"
+FAINT = "#5b6478"
+ACCENT = "#7c5cff"
+ACCENT_2 = "#22d3ee"
+GREEN = "#34d399"
+AMBER = "#fbbf24"
+RED = "#f87171"
+
+STYLE = f"""
+* {{
+    font-family: "Noto Sans", "Inter", "DejaVu Sans";
+    font-size: 13px;
+    color: {TEXT};
+}}
+QWidget#Root {{
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
+        stop:0 #0a0c11, stop:0.55 #0b0e16, stop:1 #111326);
+}}
+QFrame#Card {{
+    background: {CARD};
+    border: 1px solid {BORDER};
+    border-radius: 18px;
+}}
+QFrame#CardSoft {{
+    background: #0f121a;
+    border: 1px solid #1e2533;
+    border-radius: 14px;
+}}
+QFrame#Segmented {{
+    background: {CARD_2};
+    border: 1px solid {BORDER};
+    border-radius: 12px;
+}}
+QFrame#Pill {{
+    background: rgba(255, 255, 255, 0.045);
+    border: 1px solid rgba(255, 255, 255, 0.075);
+    border-radius: 12px;
+}}
+QLabel#H1 {{ font-size: 24px; font-weight: 700; }}
+QLabel#H2 {{ font-size: 19px; font-weight: 700; }}
+QLabel#H3 {{ font-size: 15px; font-weight: 600; }}
+QLabel#Sub {{ color: {MUTED}; font-size: 12px; }}
+QLabel#Section {{
+    color: {FAINT};
+    font-size: 10px;
+    font-weight: 700;
+}}
+QLabel#Muted {{ color: {MUTED}; }}
+QLabel#Faint {{ color: {FAINT}; font-size: 11px; }}
+QLabel#Value {{ font-weight: 600; }}
+QLabel#Error {{
+    color: #fecaca;
+    background: rgba(248, 113, 113, 0.10);
+    border: 1px solid rgba(248, 113, 113, 0.30);
+    border-radius: 10px;
+    padding: 8px 10px;
+}}
+QPushButton {{
+    background: #171c27;
+    border: 1px solid #2a3142;
+    border-radius: 10px;
+    padding: 8px 13px;
+    font-weight: 600;
+}}
+QPushButton:hover {{ background: #1d2432; border-color: #3a4360; }}
+QPushButton:pressed {{ background: #141923; }}
+QPushButton:disabled {{ color: {FAINT}; background: #121620; border-color: #1d2330; }}
+QPushButton#Primary {{
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
+        stop:0 {ACCENT}, stop:1 #4f8cff);
+    border: none;
+    border-radius: 12px;
+    padding: 11px 18px;
+    font-size: 14px;
+    font-weight: 700;
+    color: white;
+}}
+QPushButton#Primary:hover {{
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
+        stop:0 #8d72ff, stop:1 #66a0ff);
+}}
+QPushButton#Primary:disabled {{ background: #232a3a; color: #6f7890; }}
+QPushButton#Danger {{
+    background: rgba(248, 113, 113, 0.10);
+    border: 1px solid rgba(248, 113, 113, 0.32);
+    color: #fca5a5;
+}}
+QPushButton#Danger:hover {{ background: rgba(248, 113, 113, 0.17); }}
+QPushButton#Segment {{
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 9px;
+    padding: 7px 10px;
+    color: {MUTED};
+    font-weight: 600;
+}}
+QPushButton#Segment:hover {{ background: rgba(255,255,255,0.035); color: {TEXT}; }}
+QPushButton#Segment:checked {{
+    background: #222944;
+    border-color: #39426a;
+    color: white;
+}}
+QToolButton#Disclosure {{
+    background: transparent;
+    border: none;
+    color: {MUTED};
+    padding: 4px 0;
+    font-weight: 600;
+    text-align: left;
+}}
+QToolButton#Disclosure:hover {{ color: {TEXT}; }}
+QComboBox, QLineEdit {{
+    background: {CARD_2};
+    border: 1px solid #2a3142;
+    border-radius: 10px;
+    padding: 7px 10px;
+    min-height: 22px;
+    selection-background-color: {ACCENT};
+}}
+QComboBox:hover, QLineEdit:hover {{ border-color: #3b4560; }}
+QComboBox:focus, QLineEdit:focus {{ border-color: {ACCENT}; }}
+QComboBox::drop-down {{ border: none; width: 24px; }}
+QComboBox QAbstractItemView {{
+    background: #141925;
+    border: 1px solid #2a3142;
+    border-radius: 10px;
+    padding: 4px;
+    outline: none;
+    selection-background-color: #2b2455;
+}}
+QPlainTextEdit#Log {{
+    background: #090b10;
+    border: 1px solid #1e2533;
+    border-radius: 10px;
+    color: #9aa4ba;
+    font-family: "Noto Sans Mono", "JetBrains Mono", monospace;
+    font-size: 11px;
+    padding: 8px;
+    selection-background-color: {ACCENT};
+}}
+QScrollBar:vertical {{
+    background: transparent;
+    width: 9px;
+    margin: 2px;
+}}
+QScrollBar::handle:vertical {{
+    background: #2b3346;
+    border-radius: 4px;
+    min-height: 24px;
+}}
+QScrollBar::handle:vertical:hover {{ background: #3a4560; }}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: transparent; }}
+"""
+
+
+# --------------------------------------------------------------------------- #
+# Small painted widgets
+# --------------------------------------------------------------------------- #
+class StatusDot(QWidget):
+    def __init__(self, color: str = FAINT, parent=None) -> None:
+        super().__init__(parent)
+        self._color = QColor(color)
+        self._pulse = False
+        self._phase = 0.0
+        self.setFixedSize(12, 12)
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._tick)
+        self._timer.start(70)
+
+    def set_color(self, color: str, pulse: bool = False) -> None:
+        self._color = QColor(color)
+        self._pulse = pulse
+        self.update()
+
+    def _tick(self) -> None:
+        if self._pulse:
+            self._phase = (self._phase + 0.09) % (2 * math.pi)
+            self.update()
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        c = QRectF(1, 1, self.width() - 2, self.height() - 2)
+        if self._pulse:
+            alpha = 45 + int(35 * (0.5 + 0.5 * math.sin(self._phase)))
+            glow = QColor(self._color)
+            glow.setAlpha(alpha)
+            p.setPen(Qt.NoPen)
+            p.setBrush(glow)
+            p.drawEllipse(c.adjusted(-3, -3, 3, 3))
+        p.setPen(Qt.NoPen)
+        p.setBrush(self._color)
+        p.drawEllipse(c)
+
+
+class Pill(QFrame):
+    def __init__(self, text: str = "", color: str = FAINT, parent=None) -> None:
+        super().__init__(parent)
+        self.setObjectName("Pill")
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(10, 4, 11, 4)
+        lay.setSpacing(7)
+        self.dot = StatusDot(color)
+        self.label = QLabel(text)
+        self.label.setStyleSheet("font-size: 11px; font-weight: 600;")
+        lay.addWidget(self.dot)
+        lay.addWidget(self.label)
+
+    def set(self, text: str, color: str, pulse: bool = False) -> None:
+        self.label.setText(text)
+        self.dot.set_color(color, pulse)
+
+
+class Logo(QWidget):
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setFixedSize(46, 46)
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        r = QRectF(1, 1, self.width() - 2, self.height() - 2)
+        grad = QLinearGradient(r.topLeft(), r.bottomRight())
+        grad.setColorAt(0, QColor(ACCENT))
+        grad.setColorAt(1, QColor(ACCENT_2))
+        p.setPen(Qt.NoPen)
+        p.setBrush(grad)
+        p.drawRoundedRect(r, 13, 13)
+
+        # Two little screens + link
+        p.setBrush(QColor("#0c0f16"))
+        p.setPen(QPen(QColor(255, 255, 255, 220), 1.6))
+        left = QRectF(8, 13, 17, 12)
+        right = QRectF(21, 21, 17, 12)
+        p.drawRoundedRect(left, 2.5, 2.5)
+        p.drawRoundedRect(right, 2.5, 2.5)
+        p.setPen(QPen(QColor(255, 255, 255, 220), 1.4))
+        p.drawLine(QPointF(25, 17), QPointF(29, 17))
+        p.drawLine(QPointF(29, 17), QPointF(29, 27))
+        p.drawLine(QPointF(29, 27), QPointF(32, 27))
+
+
+class ScreenLink(QWidget):
+    """A small visual of the two monitors and the shared edge."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.placement = "off"          # where THIS machine is relative to peer
+        self.peer_name = "Peer"
+        self.local_size = (1920, 1080)
+        self.peer_size: tuple[int, int] | None = None
+        self.active = False
+        self._phase = 0.0
+        self.setMinimumHeight(128)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self._timer = QTimer(self)
+        self._timer.setInterval(33)
+        self._timer.timeout.connect(self._tick)
+
+    def set_data(self, placement: str, peer_name: str, local_size,
+                 peer_size=None, active: bool = False) -> None:
+        self.placement = placement
+        self.peer_name = peer_name or "Peer"
+        self.local_size = local_size
+        self.peer_size = peer_size
+        self.active = active
+        if active and not self._timer.isActive():
+            self._timer.start()
+        elif not active and self._timer.isActive():
+            self._timer.stop()
+        self.update()
+
+    def _tick(self) -> None:
+        if self.active:
+            self._phase = (self._phase + 0.012) % 1.0
+            self.update()
+
+    @staticmethod
+    def _fmt(size) -> str:
+        return f"{size[0]} × {size[1]}" if size else ""
+
+    def _monitor(self, p: QPainter, body: QRectF, local: bool, label: str,
+                 label_rect: QRectF, accent: str, align=Qt.AlignHCenter) -> None:
+        border = QColor(accent) if local else QColor("#333c51")
+        p.setPen(QPen(border, 2.0 if local else 1.3))
+        p.setBrush(QColor("#0c0f16"))
+        p.drawRoundedRect(body, 8, 8)
+
+        screen = body.adjusted(5, 5, -5, -5)
+        sg = QLinearGradient(screen.topLeft(), screen.bottomRight())
+        sg.setColorAt(0, QColor("#1a2030") if local else QColor("#151a25"))
+        sg.setColorAt(1, QColor("#0d1119"))
+        p.setPen(Qt.NoPen)
+        p.setBrush(sg)
+        p.drawRoundedRect(screen, 5, 5)
+
+        # Abstract window content
+        p.setBrush(QColor(accent))
+        p.setOpacity(0.16 if local else 0.09)
+        p.drawRoundedRect(screen.adjusted(6, 6, -6, -screen.height() * 0.42), 3, 3)
+        p.setOpacity(1.0)
+        p.setBrush(QColor(accent))
+        bar_h = max(1.5, screen.height() * 0.035)
+        p.drawRoundedRect(
+            QRectF(screen.left() + 6, screen.bottom() - 5 - bar_h,
+                   max(10.0, screen.width() * 0.30), bar_h), 1, 1)
+
+        # Stand
+        cx = body.center().x()
+        p.setPen(QPen(QColor("#333c51"), 1.5))
+        p.drawLine(QPointF(cx, body.bottom()), QPointF(cx, body.bottom() + 4))
+        p.drawLine(QPointF(cx - 9, body.bottom() + 4), QPointF(cx + 9, body.bottom() + 4))
+
+        # One-line label
+        p.setPen(QColor(TEXT if local else MUTED))
+        f = QFont(self.font())
+        f.setPointSizeF(9.0)
+        f.setWeight(QFont.DemiBold)
+        f.setLetterSpacing(QFont.AbsoluteSpacing, 0.4 if local else 0.0)
+        p.setFont(f)
+        p.drawText(label_rect, align | Qt.AlignVCenter, label)
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        rect = QRectF(self.rect()).adjusted(2, 2, -2, -2)
+        w, h = rect.width(), rect.height()
+        if w < 120 or h < 80:
+            return
+
+        local_accent = ACCENT_2 if self.active else ACCENT
+        local_label = "THIS MACHINE"
+        peer_label = self.peer_name
+        horizontal = self.placement in ("left", "right", "off")
+
+        if horizontal:
+            gap = 62
+            mw = min(205.0, (w - gap) / 2)
+            mh = min(84.0, max(30.0, h - 32.0))
+            top_y = rect.top() + max(2.0, (h - (mh + 20.0)) / 2.0)
+            if self.placement == "left":
+                lx, px = rect.left() + 4, rect.left() + 4 + mw + gap
+            elif self.placement == "right":
+                px, lx = rect.left() + 4, rect.left() + 4 + mw + gap
+            else:
+                lx, px = rect.left() + 4, rect.left() + 4 + mw + gap
+            local = QRectF(lx, top_y, mw, mh)
+            peer = QRectF(px, top_y, mw, mh)
+            local_label_rect = QRectF(local.left() - 6, local.bottom() + 5,
+                                      local.width() + 12, 14)
+            peer_label_rect = QRectF(peer.left() - 6, peer.bottom() + 5,
+                                     peer.width() + 12, 14)
+            local_align = peer_align = Qt.AlignHCenter
+            if self.placement == "left":
+                start, end = QPointF(local.right(), local.center().y()), QPointF(peer.left(), peer.center().y())
+            elif self.placement == "right":
+                start, end = QPointF(local.left(), local.center().y()), QPointF(peer.right(), peer.center().y())
+            else:
+                start, end = QPointF(local.right(), local.center().y()), QPointF(peer.left(), peer.center().y())
+        else:
+            gap = 10
+            mw = min(175.0, w * 0.46)
+            mh = min(48.0, max(20.0, (h - 2 * 19.0 - gap - 4.0) / 2.0))
+            total = 2.0 * (mh + 19.0) + gap
+            top_y = rect.top() + max(2.0, (h - total) / 2.0)
+            cx = rect.center().x() - 78.0
+            peer_top = top_y + mh + 19.0 + gap
+            local = QRectF(cx - mw / 2, top_y, mw, mh)
+            peer = QRectF(cx - mw / 2, peer_top, mw, mh)
+            local_label_rect = QRectF(local.right() + 10, local.center().y() - 7, 190, 14)
+            peer_label_rect = QRectF(peer.right() + 10, peer.center().y() - 7, 190, 14)
+            local_align = peer_align = Qt.AlignLeft
+            if self.placement == "above":
+                start, end = QPointF(local.center().x(), local.bottom()), QPointF(peer.center().x(), peer.top())
+            else:
+                start, end = QPointF(local.center().x(), local.top()), QPointF(peer.center().x(), peer.bottom())
+
+        # connection line
+        line_pen = QPen(QColor("#2c3446"), 2.0, Qt.DashLine)
+        line_pen.setDashPattern([3, 4])
+        p.setPen(line_pen)
+        p.drawLine(start, end)
+        if self.active:
+            g = QLinearGradient(start, end)
+            g.setColorAt(0.0, QColor(ACCENT))
+            g.setColorAt(1.0, QColor(ACCENT_2))
+            pen = QPen(g, 2.4)
+            pen.setCapStyle(Qt.RoundCap)
+            p.setPen(pen)
+            p.drawLine(start, end)
+            # travelling spark
+            t = self._phase
+            pt = QPointF(start.x() + (end.x() - start.x()) * t,
+                         start.y() + (end.y() - start.y()) * t)
+            for radius, alpha in ((11, 26), (6, 70), (3, 235)):
+                c = QColor(ACCENT_2)
+                c.setAlpha(alpha)
+                p.setPen(Qt.NoPen)
+                p.setBrush(c)
+                p.drawEllipse(pt, radius, radius)
+        # shared edge accent on local monitor
+        edge_pen = QPen(QColor(local_accent), 2.6)
+        edge_pen.setCapStyle(Qt.RoundCap)
+        p.setPen(edge_pen)
+        if self.placement == "left":
+            p.drawLine(QPointF(local.right(), local.top() + 9), QPointF(local.right(), local.bottom() - 9))
+        elif self.placement == "right":
+            p.drawLine(QPointF(local.left(), local.top() + 9), QPointF(local.left(), local.bottom() - 9))
+        elif self.placement == "above":
+            p.drawLine(QPointF(local.left() + 9, local.bottom()), QPointF(local.right() - 9, local.bottom()))
+        elif self.placement == "below":
+            p.drawLine(QPointF(local.left() + 9, local.top()), QPointF(local.right() - 9, local.top()))
+
+        self._monitor(p, local, True, local_label, local_label_rect, local_accent,
+                      local_align)
+        self._monitor(p, peer, False, peer_label, peer_label_rect, local_accent,
+                      peer_align)
+
+
+class ScrollPage(QWidget):
+    """Host widget for QScrollArea.
+
+    QScrollArea treats a layout's heightForWidth (which is based on sizeHints,
+    not minimums) as a hard floor, which forces a scrollbar even when the
+    content fits. Returning -1 lets the page shrink to the viewport and only
+    scroll when the real minimum height is exceeded.
+    """
+
+    def hasHeightForWidth(self) -> bool:
+        return False
+
+    def heightForWidth(self, _width: int) -> int:
+        return -1
+
+
+# --------------------------------------------------------------------------- #
+# Segmented control
+# --------------------------------------------------------------------------- #
+class Segmented(QFrame):
+    changed = Signal(str)
+
+    def __init__(self, options, parent=None) -> None:
+        super().__init__(parent)
+        self.setObjectName("Segmented")
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(3, 3, 3, 3)
+        lay.setSpacing(2)
+        self.group = QButtonGroup(self)
+        self.group.setExclusive(True)
+        self.buttons = {}
+        for value, label in options:
+            b = QPushButton(label)
+            b.setObjectName("Segment")
+            b.setCheckable(True)
+            b.setCursor(Qt.PointingHandCursor)
+            b.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            b.clicked.connect(lambda _=False, v=value: self._pick(v))
+            self.group.addButton(b)
+            lay.addWidget(b)
+            self.buttons[value] = b
+
+    def _pick(self, value: str) -> None:
+        self.changed.emit(value)
+
+    def set_value(self, value: str) -> None:
+        b = self.buttons.get(value)
+        if b is not None:
+            b.setChecked(True)
+
+    def value(self) -> str:
+        for v, b in self.buttons.items():
+            if b.isChecked():
+                return v
+        return ""
+
+
+# --------------------------------------------------------------------------- #
+# Session runner
+# --------------------------------------------------------------------------- #
+@dataclass
+class SessionConfig:
+    role: str                 # "serve" | "connect"
+    peer: str
+    edge: str | None
+    channel: int
+    screen: tuple[int, int]
+    keyboard: str | None
+    mouse: str | None
+    edge_delay_ms: int = DEFAULT_EDGE_DELAY_MS
+    edge_push: int = DEFAULT_EDGE_PUSH
+
+
+class Bridge(QObject):
+    log = Signal(str)
+    phase = Signal(str, str)          # phase, detail
+    state = Signal(str)               # idle | sending | receiving
+    rtt = Signal(int)
+    connected = Signal(str, int, int)
+    failed = Signal(str)
+    finished = Signal()
+
+
+RECONNECT_BASE_DELAY = 0.8
+RECONNECT_MAX_DELAY = 5.0
+
+
+class SessionRunner:
+    def __init__(self, bridge: Bridge, cfg: SessionConfig) -> None:
+        self.bridge = bridge
+        self.cfg = cfg
+        self.cancel = threading.Event()
+        self.srv = None
+        self.sock = None
+        self.transport = None
+        self.node: Node | None = None
+        self._ever_connected = False
+        self._reconnect_attempt = 0
+        self._reconnect_announced = False
+        self.thread = threading.Thread(target=self._run, daemon=True,
+                                       name="btkvm-session")
+
+    def start(self) -> None:
+        self.thread.start()
+
+    def stop(self) -> None:
+        self.cancel.set()
+        for obj in (self.srv, self.sock):
+            try:
+                if obj is not None:
+                    obj.close()
+            except OSError:
+                pass
+        if self.node is not None:
+            self.node.stop.set()
+        if self.transport is not None:
+            self.transport.close()
+
+    def _cleanup_attempt(self, local, virtual) -> None:
+        node = self.node
+        self.node = None
+        if node is not None:
+            try:
+                node.close()
+            except Exception:
+                pass
+        else:
+            for obj in (local, virtual):
+                if obj is not None:
+                    try:
+                        obj.close()
+                    except Exception:
+                        pass
+        if self.transport is not None:
+            try:
+                self.transport.close()
+            except Exception:
+                pass
+            self.transport = None
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
+
+    def _reconnect_detail(self) -> str:
+        if self.cfg.role == "serve":
+            return "Waiting for the other computer to come back…"
+        return f"Trying to reach {self.cfg.peer or 'the peer'} again…"
+
+    def _announce_reconnect(self) -> None:
+        if self._reconnect_announced:
+            return
+        self._reconnect_announced = True
+        self.bridge.log.emit("Connection lost — reconnecting automatically…")
+        self.bridge.phase.emit("reconnecting", self._reconnect_detail())
+
+    def _retry_delay(self) -> float:
+        delay = min(
+            RECONNECT_MAX_DELAY,
+            RECONNECT_BASE_DELAY * (2 ** min(self._reconnect_attempt, 3)),
+        )
+        self._reconnect_attempt += 1
+        return delay
+
+    def _run(self) -> None:
+        error = ""
+        try:
+            info = make_info(self.cfg.screen, self.cfg.edge)
+            while not self.cancel.is_set():
+                local = None
+                virtual = None
+                retry = False
+                try:
+                    if self.cfg.role == "serve":
+                        if self.srv is None:
+                            self.srv = transport.listen_rfcomm(self.cfg.channel)
+                            self.srv.settimeout(0.4)
+                        if not self._ever_connected:
+                            self.bridge.phase.emit("waiting", "")
+                            self.bridge.log.emit(
+                                f"Waiting for a peer on RFCOMM channel {self.cfg.channel}…")
+                        else:
+                            self.bridge.phase.emit("reconnecting",
+                                                   self._reconnect_detail())
+                        while not self.cancel.is_set():
+                            try:
+                                self.sock, _addr = self.srv.accept()
+                                break
+                            except socket.timeout:
+                                continue
+                            except OSError:
+                                if self.cancel.is_set():
+                                    break
+                                raise
+                        if self.cancel.is_set():
+                            break
+                    else:
+                        if not self._ever_connected:
+                            self.bridge.phase.emit("connecting", "")
+                            self.bridge.log.emit(
+                                f"Connecting to {self.cfg.peer} on channel {self.cfg.channel}…")
+                        else:
+                            self.bridge.phase.emit("reconnecting",
+                                                   self._reconnect_detail())
+                        self.sock = transport.connect_rfcomm(
+                            self.cfg.peer, self.cfg.channel, cancel=self.cancel)
+                    if self.cancel.is_set():
+                        break
+
+                    self.transport = transport.Transport(self.sock)
+                    peer = handshake(self.transport, info,
+                                     self.cfg.role == "serve",
+                                     cancel=self.cancel)
+                    if self.cancel.is_set():
+                        break
+                    name = str(peer.get("name", "peer"))
+                    if self._ever_connected:
+                        self.bridge.log.emit(
+                            f"Reconnected to {name} ({peer['w']}×{peer['h']}).")
+                    else:
+                        self.bridge.log.emit(
+                            f"Connected to {name} ({peer['w']}×{peer['h']}).")
+
+                    # Resolve Auto-detect (None) paths and open hardware before
+                    # creating virtual devices so a failure does not leave
+                    # transient uinput nodes behind.
+                    local = LocalInput(self.cfg.keyboard, self.cfg.mouse)
+                    virtual = VirtualInput()
+                    self.node = Node(
+                        self.transport, info, peer, virtual, local,
+                        edge=self.cfg.edge,
+                        edge_delay_ms=self.cfg.edge_delay_ms,
+                        edge_push=self.cfg.edge_push,
+                        quiet=True,
+                        on_log=self.bridge.log.emit,
+                        on_state=self.bridge.state.emit,
+                        on_rtt=self.bridge.rtt.emit,
+                    )
+                    self._ever_connected = True
+                    self._reconnect_attempt = 0
+                    self._reconnect_announced = False
+                    self.bridge.connected.emit(name, int(peer["w"]),
+                                               int(peer["h"]))
+                    self.node.run()
+                    if self.cancel.is_set():
+                        break
+                    # Peer disconnected / Bluetooth dropped / local device went
+                    # away. Keep the session runner alive and reconnect.
+                    self._announce_reconnect()
+                    retry = True
+                except InputSetupError as ex:
+                    if not self.cancel.is_set():
+                        self.bridge.log.emit(
+                            f"session error: {type(ex).__name__}: {ex}")
+                        error = self._friendly(ex)
+                    break
+                except PermissionError as ex:
+                    if not self.cancel.is_set():
+                        self.bridge.log.emit(
+                            f"session error: {type(ex).__name__}: {ex}")
+                        error = self._friendly(ex)
+                    break
+                except (OSError, transport.TransportClosed,
+                        proto.ProtocolError) as ex:
+                    if self.cancel.is_set():
+                        break
+                    if not self._ever_connected:
+                        self.bridge.log.emit(
+                            f"session error: {type(ex).__name__}: {ex}")
+                        error = self._friendly(ex)
+                        break
+                    self._announce_reconnect()
+                    self.bridge.log.emit(
+                        f"Reconnect attempt failed: {type(ex).__name__}: {ex}")
+                    retry = True
+                except Exception as ex:  # noqa: BLE001 - surfaced in the UI
+                    if not self.cancel.is_set():
+                        self.bridge.log.emit(
+                            f"session error: {type(ex).__name__}: {ex}")
+                        error = self._friendly(ex)
+                    break
+                finally:
+                    self._cleanup_attempt(local, virtual)
+
+                if not retry or self.cancel.is_set():
+                    break
+                if self.cancel.wait(self._retry_delay()):
+                    break
+        except Exception as ex:  # noqa: BLE001 - surfaced in the UI
+            if not self.cancel.is_set():
+                self.bridge.log.emit(f"session error: {type(ex).__name__}: {ex}")
+                error = self._friendly(ex)
+        finally:
+            self._cleanup_attempt(None, None)
+            if self.srv is not None:
+                try:
+                    self.srv.close()
+                except OSError:
+                    pass
+                self.srv = None
+            if error:
+                self.bridge.failed.emit(error)
+            self.bridge.finished.emit()
+
+    def _friendly(self, ex: Exception) -> str:
+        if isinstance(ex, PermissionError):
+            return ("Cannot bind the RFCOMM channel (permission denied). "
+                    "Run `sudo python3 -m btkvm serve …` in a terminal instead.")
+        if isinstance(ex, InputSetupError):
+            return str(ex)
+        if isinstance(ex, transport.TransportClosed):
+            return ("The other computer closed the connection before the "
+                    "session started. Try again.")
+        if isinstance(ex, proto.ProtocolError):
+            return f"Bluetooth handshake failed: {ex}"
+        if isinstance(ex, TimeoutError):
+            return (f"Timed out connecting to {self.cfg.peer or 'the peer'} on "
+                    f"RFCOMM channel {self.cfg.channel}. Make sure the other "
+                    "computer is running Wait for peer, then try again.")
+        if isinstance(ex, OSError):
+            if ex.errno in (errno.EADDRINUSE, errno.EBUSY):
+                return ("That RFCOMM channel is already in use. Pick a different "
+                        "channel in Advanced settings on both machines (e.g. 14).")
+            if ex.errno in (errno.ECONNREFUSED, errno.ECONNABORTED,
+                            errno.ETIMEDOUT, errno.EHOSTUNREACH,
+                            errno.ENETUNREACH, errno.EHOSTDOWN):
+                return (f"Could not connect on RFCOMM channel {self.cfg.channel}. "
+                        "Start Wait for peer on the other computer first, make "
+                        "sure both machines are paired, trusted and connected, "
+                        "and use the same channel.")
+        return str(ex)
+
+
+# --------------------------------------------------------------------------- #
+# Helpers
+# --------------------------------------------------------------------------- #
+def _bt(args: list[str], timeout: float = 4.0) -> str:
+    try:
+        out = subprocess.run(["bluetoothctl", *args], capture_output=True,
+                             text=True, timeout=timeout)
+        return (out.stdout or "") + (out.stderr or "")
+    except Exception:
+        return ""
+
+
+def _parse_info(text: str) -> dict:
+    data = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if ":" in line:
+            k, v = line.split(":", 1)
+            k = k.strip()
+            if k not in data:
+                data[k] = v.strip()
+    return data
+
+
+def _paired_devices() -> list[tuple[str, str]]:
+    text = _bt(["devices", "Paired"])
+    rows = []
+    for line in text.splitlines():
+        m = re.match(r"Device\s+([0-9A-Fa-f:]{17})\s*(.*)", line.strip())
+        if m:
+            rows.append((m.group(1).upper(), m.group(2).strip() or m.group(1).upper()))
+
+    # Put computers first (and the currently connected one before the rest),
+    # so the default choice is the other btkvm machine rather than a headset.
+    def rank(row: tuple[str, str]) -> tuple[int, int, str]:
+        mac, name = row
+        info = _parse_info(_bt(["info", mac], timeout=2.0))
+        is_computer = info.get("Icon", "").lower() in ("computer", "laptop", "desktop")
+        connected = info.get("Connected") == "yes"
+        return (0 if is_computer else 1, 0 if connected else 1, name.lower())
+
+    rows.sort(key=rank)
+    return rows
+
+
+def _edge_for_placement(placement: str) -> str | None:
+    """The local edge to leave through, given where this screen sits."""
+    return {
+        "left": "right",
+        "right": "left",
+        "above": "bottom",
+        "below": "top",
+        "off": None,
+    }.get(placement)
+
+
+# --------------------------------------------------------------------------- #
+# Main window
+# --------------------------------------------------------------------------- #
+class MainWindow(QMainWindow):
+    bt_info = Signal(str, str)
+    bt_reconnected = Signal(bool)
+    peers_loaded = Signal(int, list)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle(f"{APP_NAME} — {APP_TAGLINE}")
+        self.setMinimumSize(900, 620)
+        self.resize(1040, 680)
+
+        self.settings = QSettings("btkvm", "gui")
+        self.bridge = Bridge()
+        self.bridge.log.connect(self._on_log)
+        self.bridge.phase.connect(self._on_phase)
+        self.bridge.state.connect(self._on_state)
+        self.bridge.rtt.connect(self._on_rtt)
+        self.bridge.connected.connect(self._on_connected)
+        self.bridge.failed.connect(self._on_failed)
+        self.bridge.finished.connect(self._on_finished)
+        self.bt_info.connect(self._apply_bt_status)
+        self.bt_reconnected.connect(self._on_bt_reconnected)
+        self.peers_loaded.connect(self._apply_peers)
+
+        self.runner: SessionRunner | None = None
+        self.node: Node | None = None
+        self.phase = "idle"
+        self.control_state = "idle"
+        self.peer_name = ""
+        self.peer_w = 0
+        self.peer_h = 0
+        self._log_lines: list[str] = []
+        self._bt_reconnecting = False
+        self._bt_checking = False
+        self._peers_seq = 0
+        self._peer_target = ""
+
+        self._build_ui()
+        self._restore_settings()
+        self._refresh_peers(select_saved=True)
+        self._refresh_devices()
+        self._update_placement_visual()
+        self._update_bt_status()
+        self._set_phase("idle")
+
+        self._bt_timer = QTimer(self)
+        self._bt_timer.timeout.connect(self._update_bt_status)
+        self._bt_timer.start(6000)
+
+    # -- UI construction ----------------------------------------------------
+    def _card(self) -> tuple[QFrame, QVBoxLayout]:
+        card = QFrame()
+        card.setObjectName("Card")
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(20, 16, 20, 16)
+        lay.setSpacing(7)
+        return card, lay
+
+    def _section(self, text: str) -> QLabel:
+        lab = QLabel(text.upper())
+        lab.setObjectName("Section")
+        return lab
+
+    def _build_ui(self) -> None:
+        root = QWidget()
+        root.setObjectName("Root")
+        root.setAttribute(Qt.WA_StyledBackground, True)
+        self.setCentralWidget(root)
+        outer = QVBoxLayout(root)
+        outer.setContentsMargins(24, 20, 24, 20)
+        outer.setSpacing(16)
+
+        # Header
+        header = QHBoxLayout()
+        header.setSpacing(12)
+        logo = Logo()
+        header.addWidget(logo)
+        titles = QVBoxLayout()
+        titles.setSpacing(1)
+        title = QLabel(APP_NAME)
+        title.setStyleSheet("font-size: 22px; font-weight: 800;")
+        subtitle = QLabel(APP_TAGLINE)
+        subtitle.setObjectName("Sub")
+        titles.addWidget(title)
+        titles.addWidget(subtitle)
+        header.addLayout(titles)
+        header.addStretch(1)
+        self.bt_pill = Pill("Bluetooth", FAINT)
+        header.addWidget(self.bt_pill)
+        outer.addLayout(header)
+
+        body = QHBoxLayout()
+        body.setSpacing(16)
+        outer.addLayout(body, 1)
+
+        # Left: setup / session stack
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self._scroll_wrap(self._build_setup_page()))
+        self.stack.addWidget(self._scroll_wrap(self._build_session_page()))
+        body.addWidget(self.stack, 1)
+
+        # Right: status column (scrolls if the window is very short)
+        body.addWidget(self._build_sidebar())
+
+    def _scroll_wrap(self, page: QWidget, *, fit_content: bool = False) -> QScrollArea:
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setStyleSheet(
+            "QScrollArea { background: transparent; border: none; }"
+            "QScrollArea > QWidget > QWidget { background: transparent; }")
+        scroll.viewport().setAutoFillBackground(False)
+        if fit_content:
+            # Use the widget's own heightForWidth (accurate for wrapped labels)
+            # so a tall sidebar scrolls instead of squeezing its cards.
+            scroll.setWidget(page)
+            return scroll
+        body = ScrollPage()
+        body.setObjectName("ScrollBody")
+        inner = QVBoxLayout(body)
+        inner.setContentsMargins(0, 0, 0, 0)
+        inner.setSpacing(0)
+        inner.addWidget(page)
+        scroll.setWidget(body)
+        return scroll
+
+    def _build_setup_page(self) -> QWidget:
+        card, lay = self._card()
+        card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+
+        title = QLabel("Share this keyboard & mouse")
+        title.setObjectName("H1")
+        sub = QLabel("One keyboard and mouse, two computers — no Wi-Fi required.")
+        sub.setObjectName("Sub")
+        lay.addWidget(title)
+        lay.addWidget(sub)
+        lay.addSpacing(4)
+
+        lay.addWidget(self._section("Connection"))
+        self.role_seg = Segmented([("serve", "Wait for peer"),
+                                   ("connect", "Connect to peer")])
+        self.role_seg.changed.connect(self._on_role_changed)
+        lay.addWidget(self.role_seg)
+
+        peer_row = QHBoxLayout()
+        peer_row.setSpacing(8)
+        self.peer_combo = QComboBox()
+        self.peer_combo.setMinimumWidth(260)
+        self.peer_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.peer_combo.setMinimumContentsLength(18)
+        self.peer_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.peer_combo.currentIndexChanged.connect(self._on_peer_changed)
+        peer_row.addWidget(self.peer_combo, 1)
+        refresh = QPushButton("Refresh")
+        refresh.setCursor(Qt.PointingHandCursor)
+        refresh.clicked.connect(lambda: self._refresh_peers(select_saved=False))
+        peer_row.addWidget(refresh)
+        lay.addLayout(peer_row)
+
+        lay.addSpacing(2)
+        lay.addWidget(self._section("Screen layout"))
+        self.link = ScreenLink()
+        self.link.setMinimumHeight(132)
+        lay.addWidget(self.link, 1)
+        self.placement_seg = Segmented([
+            ("left", "Left"), ("right", "Right"), ("above", "Above"),
+            ("below", "Below"), ("off", "Off"),
+        ])
+        self.placement_seg.changed.connect(self._on_placement_changed)
+        lay.addWidget(self.placement_seg)
+        self.placement_hint = QLabel("")
+        self.placement_hint.setObjectName("Faint")
+        self.placement_hint.setWordWrap(True)
+        lay.addWidget(self.placement_hint)
+
+        # Advanced disclosure
+        self.advanced_btn = QToolButton()
+        self.advanced_btn.setObjectName("Disclosure")
+        self.advanced_btn.setText("▸  Advanced settings")
+        self.advanced_btn.setCursor(Qt.PointingHandCursor)
+        self.advanced_btn.setCheckable(True)
+        self.advanced_btn.clicked.connect(self._toggle_advanced)
+        lay.addWidget(self.advanced_btn)
+
+        self.advanced = QFrame()
+        self.advanced.setObjectName("CardSoft")
+        adv = QGridLayout(self.advanced)
+        adv.setContentsMargins(12, 10, 12, 10)
+        adv.setHorizontalSpacing(8)
+        adv.setVerticalSpacing(8)
+        self.kbd_combo = QComboBox()
+        self.mouse_combo = QComboBox()
+        self.channel_combo = QComboBox()
+        self.edge_combo = QComboBox()
+        for combo in (self.kbd_combo, self.mouse_combo):
+            combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            combo.setMinimumContentsLength(8)
+            combo.setMinimumWidth(96)
+            combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.channel_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        for ch in range(1, 31):
+            self.channel_combo.addItem(f"Channel {ch}", ch)
+        self.screen_edit = QLineEdit()
+        self.screen_edit.setPlaceholderText("e.g. 1920x1080")
+        self.screen_edit.setMinimumWidth(96)
+        self.screen_edit.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.screen_edit.textChanged.connect(self._on_screen_changed)
+        self.edge_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        for key, (label, _delay, _push) in EDGE_PRESETS.items():
+            self.edge_combo.addItem(label, key)
+        self.edge_combo.setToolTip(
+            "How deliberate an edge crossing must be: the pointer has to be "
+            "pushed past the edge and held there briefly before control switches.")
+        adv.setColumnStretch(1, 1)
+        adv.setColumnStretch(3, 1)
+        adv.addWidget(QLabel("Keyboard"), 0, 0)
+        adv.addWidget(self.kbd_combo, 0, 1)
+        adv.addWidget(QLabel("Mouse / touchpad"), 0, 2)
+        adv.addWidget(self.mouse_combo, 0, 3)
+        adv.addWidget(QLabel("RFCOMM channel"), 1, 0)
+        adv.addWidget(self.channel_combo, 1, 1)
+        adv.addWidget(QLabel("This screen"), 1, 2)
+        adv.addWidget(self.screen_edit, 1, 3)
+        adv.addWidget(QLabel("Edge resistance"), 2, 0)
+        adv.addWidget(self.edge_combo, 2, 1)
+        refresh_dev = QPushButton("Rescan input devices")
+        refresh_dev.setCursor(Qt.PointingHandCursor)
+        refresh_dev.clicked.connect(self._refresh_devices)
+        adv.addWidget(refresh_dev, 2, 2, 1, 2)
+        edge_note = QLabel("Edge switching waits for a deliberate push and a "
+                           "brief hold. Choose Firm push if you often work near "
+                           "screen borders; Instant restores immediate switching.")
+        edge_note.setObjectName("Faint")
+        edge_note.setWordWrap(True)
+        adv.addWidget(edge_note, 3, 0, 1, 4)
+        self.advanced.setVisible(False)
+        lay.addWidget(self.advanced)
+
+        self.error_label = QLabel("")
+        self.error_label.setObjectName("Error")
+        self.error_label.setWordWrap(True)
+        self.error_label.setVisible(False)
+        lay.addWidget(self.error_label)
+
+        lay.addStretch(1)
+        self.start_btn = QPushButton("Start sharing")
+        self.start_btn.setObjectName("Primary")
+        self.start_btn.setCursor(Qt.PointingHandCursor)
+        self.start_btn.setMinimumHeight(44)
+        self.start_btn.clicked.connect(self._start)
+        lay.addWidget(self.start_btn)
+        self.start_hint = QLabel("")
+        self.start_hint.setObjectName("Faint")
+        self.start_hint.setAlignment(Qt.AlignHCenter)
+        lay.addWidget(self.start_hint)
+        return card
+
+    def _build_session_page(self) -> QWidget:
+        card, lay = self._card()
+        self.session_title = QLabel("Session active")
+        self.session_title.setObjectName("H1")
+        lay.addWidget(self.session_title)
+        self.session_sub = QLabel("")
+        self.session_sub.setObjectName("Sub")
+        lay.addWidget(self.session_sub)
+        lay.addSpacing(2)
+
+        self.session_link = ScreenLink()
+        self.session_link.setMinimumHeight(138)
+        lay.addWidget(self.session_link, 1)
+
+        self.session_state = QLabel("Control is on this machine")
+        self.session_state.setObjectName("H2")
+        lay.addWidget(self.session_state)
+        self.session_detail = QLabel("")
+        self.session_detail.setObjectName("Sub")
+        self.session_detail.setWordWrap(True)
+        lay.addWidget(self.session_detail)
+
+        chips = QHBoxLayout()
+        chips.setSpacing(8)
+        self.latency_pill = Pill("RTT —", FAINT)
+        self.peer_pill = Pill("Peer", FAINT)
+        chips.addWidget(self.latency_pill)
+        chips.addWidget(self.peer_pill)
+        chips.addStretch(1)
+        lay.addLayout(chips)
+
+        buttons = QHBoxLayout()
+        buttons.setSpacing(8)
+        self.handover_btn = QPushButton("Hand control over")
+        self.handover_btn.setCursor(Qt.PointingHandCursor)
+        self.handover_btn.clicked.connect(self._toggle_control)
+        self.stop_btn = QPushButton("Stop sharing")
+        self.stop_btn.setObjectName("Danger")
+        self.stop_btn.setCursor(Qt.PointingHandCursor)
+        self.stop_btn.clicked.connect(self._stop)
+        buttons.addWidget(self.handover_btn, 1)
+        buttons.addWidget(self.stop_btn)
+        lay.addLayout(buttons)
+        hint = QLabel("Ctrl+Alt+Q hands control over or takes it back at any time; "
+                      "with a screen layout set, moving back across the shared edge also returns it.")
+        hint.setWordWrap(True)
+        hint.setObjectName("Faint")
+        lay.addWidget(hint)
+        self.handover_btn.setToolTip(
+            "Same as Ctrl+Alt+Q: hand control to the other computer or bring it back. "
+            "When control is on the other computer, use Ctrl+Alt+Q or the shared "
+            "screen edge to return (local input is grabbed while sharing).")
+
+        self.log_view = QPlainTextEdit()
+        self.log_view.setObjectName("Log")
+        self.log_view.setReadOnly(True)
+        self.log_view.setMaximumBlockCount(300)
+        self.log_view.setMinimumHeight(78)
+        lay.addWidget(self.log_view, 1)
+        return card
+
+    def _build_sidebar(self) -> QWidget:
+        panel = QWidget()
+        panel.setObjectName("Sidebar")
+        lay = QVBoxLayout(panel)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(14)
+        lay.addWidget(self._build_status_card())
+        lay.addWidget(self._build_bt_card())
+        lay.addWidget(self._build_tips_card())
+        lay.addStretch(1)
+        scroll = self._scroll_wrap(panel, fit_content=True)
+        scroll.setFixedWidth(286)
+        return scroll
+
+    def _build_status_card(self) -> QWidget:
+        card, lay = self._card()
+        lay.addWidget(self._section("Session"))
+        row = QHBoxLayout()
+        row.setSpacing(9)
+        self.status_dot = StatusDot(FAINT)
+        self.status_title = QLabel("Not connected")
+        self.status_title.setObjectName("H3")
+        row.addWidget(self.status_dot, 0, Qt.AlignVCenter)
+        row.addWidget(self.status_title, 1)
+        lay.addLayout(row)
+        self.status_detail = QLabel("Choose a computer and start sharing.")
+        self.status_detail.setObjectName("Sub")
+        self.status_detail.setWordWrap(True)
+        lay.addWidget(self.status_detail)
+        lay.addSpacing(4)
+
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(12)
+        grid.setVerticalSpacing(6)
+        self.stat_peer = QLabel("—")
+        self.stat_screen = QLabel("—")
+        self.stat_edge = QLabel("—")
+        self.stat_channel = QLabel("—")
+        for i, (k, w) in enumerate((("Peer", self.stat_peer),
+                                    ("This screen", self.stat_screen),
+                                    ("Edge", self.stat_edge),
+                                    ("Channel", self.stat_channel))):
+            kl = QLabel(k)
+            kl.setObjectName("Muted")
+            grid.addWidget(kl, i, 0)
+            w.setObjectName("Value")
+            w.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            grid.addWidget(w, i, 1)
+        lay.addLayout(grid)
+        lay.addStretch(1)
+        return card
+
+    def _build_bt_card(self) -> QWidget:
+        card, lay = self._card()
+        lay.addWidget(self._section("Bluetooth link"))
+        self.bt_name = QLabel("No peer selected")
+        self.bt_name.setObjectName("H3")
+        lay.addWidget(self.bt_name)
+        self.bt_detail = QLabel("")
+        self.bt_detail.setObjectName("Faint")
+        self.bt_detail.setWordWrap(True)
+        lay.addWidget(self.bt_detail)
+        self.reconnect_btn = QPushButton("Reconnect Bluetooth")
+        self.reconnect_btn.setCursor(Qt.PointingHandCursor)
+        self.reconnect_btn.clicked.connect(self._reconnect_bt)
+        lay.addWidget(self.reconnect_btn)
+        return card
+
+    def _build_tips_card(self) -> QWidget:
+        card, lay = self._card()
+        lay.addWidget(self._section("Quick tips"))
+        for text in (
+            "Push firmly past the shared edge and hold briefly to switch screens.",
+            "Ctrl+Alt+Q (or the handover button) hands control over or takes it back.",
+            "With a screen layout set, cross back over the shared edge to return control.",
+        ):
+            lab = QLabel(f"<span style='color:{ACCENT}'>●</span>&nbsp;&nbsp;{text}")
+            lab.setWordWrap(True)
+            lab.setStyleSheet("font-size: 11.5px; color: #b9c1d1;")
+            lay.addWidget(lab)
+        return card
+
+    # -- settings -----------------------------------------------------------
+    def _restore_settings(self) -> None:
+        role = str(self.settings.value("role", "serve"))
+        if role not in ("serve", "connect"):
+            role = "serve"
+        self.role_seg.set_value(role)
+
+        placement = str(self.settings.value("placement", "off"))
+        if placement not in ("left", "right", "above", "below", "off"):
+            placement = "off"
+        self.placement_seg.set_value(placement)
+
+        channel = self.settings.value("channel", 12, type=int)
+        idx = self.channel_combo.findData(channel)
+        if idx >= 0:
+            self.channel_combo.setCurrentIndex(idx)
+
+        saved_screen = str(self.settings.value("screen", ""))
+        if saved_screen:
+            self.screen_edit.setText(saved_screen)
+        else:
+            detected = detect_screen()
+            if detected:
+                self.screen_edit.setText(f"{detected[0]}x{detected[1]}")
+
+        saved_edge = str(self.settings.value("edge_preset", "balanced"))
+        preset_idx = self.edge_combo.findData(saved_edge)
+        if preset_idx < 0:
+            preset_idx = self.edge_combo.findData("balanced")
+        self.edge_combo.setCurrentIndex(max(0, preset_idx))
+
+        saved_kbd = str(self.settings.value("keyboard", ""))
+        saved_mouse = str(self.settings.value("mouse", ""))
+        self._saved_kbd = saved_kbd
+        self._saved_mouse = saved_mouse
+        self._saved_peer = str(self.settings.value("peer", ""))
+
+        geo = self.settings.value("geometry")
+        if geo is not None:
+            self.restoreGeometry(geo)
+
+        self._on_role_changed(role, save=False)
+        self._on_placement_changed(placement, save=False)
+
+    def _save_settings(self) -> None:
+        self.settings.setValue("role", self.role_seg.value())
+        self.settings.setValue("placement", self.placement_seg.value())
+        self.settings.setValue("channel", self.channel_combo.currentData())
+        self.settings.setValue("edge_preset",
+                               self.edge_combo.currentData() or "balanced")
+        self.settings.setValue("screen", self.screen_edit.text().strip())
+        self.settings.setValue("peer", self.peer_combo.currentData() or "")
+        self.settings.setValue("keyboard", self.kbd_combo.currentData() or "")
+        self.settings.setValue("mouse", self.mouse_combo.currentData() or "")
+
+    def _edge_tuning(self) -> tuple[int, int]:
+        preset = EDGE_PRESETS.get(str(self.edge_combo.currentData() or ""))
+        if preset is not None:
+            return int(preset[1]), int(preset[2])
+        return DEFAULT_EDGE_DELAY_MS, DEFAULT_EDGE_PUSH
+
+    # -- peers / devices ----------------------------------------------------
+    def _refresh_peers(self, select_saved: bool = True) -> None:
+        """Scan paired Bluetooth devices in the background (never block the UI)."""
+        current = self.peer_combo.currentData()
+        self._peer_target = (self._saved_peer if select_saved
+                             else (str(current) if current else ""))
+        self._peers_seq += 1
+        seq = self._peers_seq
+        if self.peer_combo.count() == 0:
+            self.peer_combo.blockSignals(True)
+            self.peer_combo.addItem("Scanning paired devices…", None)
+            self.peer_combo.blockSignals(False)
+
+        def work() -> None:
+            try:
+                rows = _paired_devices()
+            except Exception:
+                rows = []
+            self.peers_loaded.emit(seq, rows)
+
+        threading.Thread(target=work, daemon=True, name="btkvm-peers").start()
+
+    def _apply_peers(self, seq: int, rows: list) -> None:
+        if seq != self._peers_seq:
+            return
+        target = self._peer_target
+        self.peer_combo.blockSignals(True)
+        self.peer_combo.clear()
+        for mac, name in rows:
+            self.peer_combo.addItem(f"{name}   ·   {mac}", mac)
+        if not rows:
+            self.peer_combo.addItem("No paired devices found", None)
+        idx = -1
+        if target:
+            idx = self.peer_combo.findData(target)
+        if idx < 0 and rows:
+            idx = 0
+        if idx >= 0:
+            self.peer_combo.setCurrentIndex(idx)
+        self.peer_combo.blockSignals(False)
+        self._on_peer_changed(self.peer_combo.currentIndex())
+
+    def _refresh_devices(self) -> None:
+        try:
+            rows = list(list_devices())
+        except Exception:
+            rows = []
+        for combo, kind, saved in ((self.kbd_combo, "keyboard", self._saved_kbd),
+                                   (self.mouse_combo, "mouse", self._saved_mouse)):
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItem("Auto-detect", None)
+            for path, name, k in rows:
+                if k == kind:
+                    combo.addItem(f"{name}  —  {path}", path)
+            idx = combo.findData(saved) if saved else 0
+            combo.setCurrentIndex(idx if idx >= 0 else 0)
+            combo.blockSignals(False)
+
+    def _peer_mac(self) -> str:
+        data = self.peer_combo.currentData()
+        return str(data) if data else ""
+
+    def _peer_label(self) -> str:
+        data = self.peer_combo.currentData()
+        if not data:
+            return "Peer"
+        text = self.peer_combo.currentText()
+        return text.split("   ·   ")[0].strip() or "Peer"
+
+    def _update_bt_status(self) -> None:
+        """Ask bluetoothctl about the selected peer without blocking the UI."""
+        mac = self._peer_mac()
+        if not mac:
+            self.bt_pill.set("Bluetooth", FAINT)
+            self.bt_name.setText("No peer selected")
+            self.bt_detail.setText("Pick a paired computer above.")
+            self.reconnect_btn.setEnabled(False)
+            return
+        if self._bt_checking:
+            return
+        self._bt_checking = True
+        if not self.bt_name.text() or self.bt_name.text() == "No peer selected":
+            self.bt_detail.setText("Checking Bluetooth link…")
+
+        def work() -> None:
+            out = _bt(["info", mac], timeout=2.5)
+            self.bt_info.emit(mac, out)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _apply_bt_status(self, mac: str, out: str) -> None:
+        self._bt_checking = False
+        if mac != self._peer_mac():
+            self._update_bt_status()
+            return
+        info = _parse_info(out)
+        if not info:
+            self.bt_name.setText(self._peer_label())
+            self.bt_pill.set("Bluetooth · status unavailable", FAINT)
+            self.bt_detail.setText(
+                f"{mac}\nCould not query bluetoothctl. Is BlueZ running?")
+            self.reconnect_btn.setEnabled(True)
+            return
+        name = info.get("Name") or self._peer_label()
+        paired = info.get("Paired") == "yes"
+        trusted = info.get("Trusted") == "yes"
+        connected = info.get("Connected") == "yes"
+        self.bt_name.setText(name)
+        if connected:
+            bits = ["Paired" if paired else "Not paired"]
+            if trusted:
+                bits.append("Trusted")
+            bits.append("Connected")
+            self.bt_pill.set(f"Bluetooth · {name} connected", GREEN, pulse=True)
+            self.bt_detail.setText(f"{mac}\n{' · '.join(bits)}")
+            self.reconnect_btn.setEnabled(False)
+        elif paired:
+            self.bt_pill.set(f"Bluetooth · {name} not connected", AMBER)
+            self.bt_detail.setText(
+                f"{mac}\nPaired{' · Trusted' if trusted else ''} · Not connected")
+            self.reconnect_btn.setEnabled(not self._bt_reconnecting)
+        else:
+            self.bt_pill.set("Bluetooth · not paired", RED)
+            self.bt_detail.setText(
+                f"{mac}\nPair the machines in System Settings → Bluetooth.")
+            self.reconnect_btn.setEnabled(False)
+
+    def _reconnect_bt(self) -> None:
+        mac = self._peer_mac()
+        if not mac or self._bt_reconnecting:
+            return
+        self._bt_reconnecting = True
+        self.reconnect_btn.setEnabled(False)
+        self.reconnect_btn.setText("Reconnecting…")
+        self._append_log(f"Connecting Bluetooth to {mac}…")
+
+        def work() -> None:
+            out = _bt(["connect", mac], timeout=20)
+            ok = "Connection successful" in out or "Connected: yes" in out
+            self.bt_reconnected.emit(ok)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_bt_reconnected(self, ok: bool) -> None:
+        self._bt_reconnecting = False
+        self.reconnect_btn.setText("Reconnect Bluetooth")
+        self._append_log("Bluetooth connected." if ok else
+                         "Bluetooth connect failed. Check that the other machine is on and discoverable.")
+        self._update_bt_status()
+
+    # -- UI state -----------------------------------------------------------
+    def _append_log(self, text: str) -> None:
+        stamp = time.strftime("%H:%M:%S")
+        line = f"{stamp}  {text}"
+        self._log_lines.append(line)
+        self.log_view.appendPlainText(line)
+
+    def _on_log(self, text: str) -> None:
+        self._append_log(text)
+
+    def _on_role_changed(self, role: str, save: bool = True) -> None:
+        if save:
+            self._save_settings()
+        if role == "serve":
+            self.start_hint.setText("Start this first. The other computer will connect to it.")
+        else:
+            self.start_hint.setText("Start the other computer in “Wait for peer” mode first.")
+        self._update_placement_visual()
+
+    def _on_placement_changed(self, placement: str, save: bool = True) -> None:
+        if save:
+            self._save_settings()
+        self._update_placement_visual()
+
+    def _on_screen_changed(self, _text: str) -> None:
+        self._update_placement_visual()
+
+    def _on_peer_changed(self, _index: int) -> None:
+        self._save_settings()
+        self._update_placement_visual()
+        self._update_bt_status()
+
+    def _toggle_advanced(self) -> None:
+        self.advanced.setVisible(self.advanced_btn.isChecked())
+        self.advanced_btn.setText(("▾  Advanced settings" if self.advanced_btn.isChecked()
+                                   else "▸  Advanced settings"))
+
+    def _update_placement_visual(self) -> None:
+        placement = self.placement_seg.value() or "off"
+        peer = self._peer_label()
+        screen = parse_size(self.screen_edit.text()) or detect_screen() or (1920, 1080)
+        peer_size = (self.peer_w, self.peer_h) if self.peer_w and self.peer_h else None
+        self.link.set_data(placement, peer, screen, peer_size, active=False)
+        self.session_link.set_data(placement, peer, screen, peer_size,
+                                   active=self.phase == "active")
+        edge = _edge_for_placement(placement)
+        if placement == "off":
+            hint = "Edge switching is off — use Ctrl+Alt+Q to hand control over."
+            edge_text = "Hotkey only"
+        else:
+            hint = (f"This screen is {placement} of {peer}. "
+                    f"Push firmly past the {edge} edge to hand control over.")
+            edge_text = f"{edge.capitalize()} edge"
+        self.placement_hint.setText(hint)
+        self.stat_peer.setText(peer if self._peer_mac() else "—")
+        self.stat_screen.setText(f"{screen[0]} × {screen[1]}")
+        self.stat_edge.setText(edge_text)
+        self.stat_channel.setText(str(self.channel_combo.currentData()))
+        self.start_btn.setText("Start waiting" if self.role_seg.value() == "serve"
+                               else "Connect & share")
+        if self.phase == "active":
+            self.session_link.active = True
+
+    def _set_phase(self, phase: str, detail: str = "") -> None:
+        self.phase = phase
+        if phase == "idle":
+            self.status_dot.set_color(FAINT)
+            self.status_title.setText("Not connected")
+            self.status_detail.setText("Choose a computer and start sharing.")
+            self.stack.setCurrentIndex(0)
+            self.start_btn.setEnabled(True)
+            self.start_btn.setText("Start waiting" if self.role_seg.value() == "serve"
+                                   else "Connect & share")
+            self.handover_btn.setEnabled(False)
+        elif phase == "starting":
+            self.status_dot.set_color(ACCENT, pulse=True)
+            self.status_title.setText("Starting…")
+            self.status_detail.setText(detail or "Preparing the session.")
+        elif phase == "waiting":
+            self.status_dot.set_color(ACCENT, pulse=True)
+            self.status_title.setText("Waiting for peer")
+            self.status_detail.setText("Start the other computer in Connect mode.")
+        elif phase == "connecting":
+            self.status_dot.set_color(ACCENT, pulse=True)
+            self.status_title.setText("Connecting…")
+            self.status_detail.setText("Talking to the other machine over Bluetooth.")
+        elif phase == "reconnecting":
+            self.status_dot.set_color(AMBER, pulse=True)
+            self.status_title.setText("Reconnecting…")
+            self.status_detail.setText(
+                detail or "Trying to restore the Bluetooth link.")
+            self.stack.setCurrentIndex(1)
+            self.handover_btn.setEnabled(False)
+            self.latency_pill.set("RTT —", FAINT)
+            self.session_title.setText("Reconnecting…")
+            self.session_sub.setText(
+                "The link dropped — keep both apps open; the session resumes "
+                "automatically.")
+            self.session_state.setText("Connection lost")
+            self.session_detail.setText(
+                detail or "Waiting for the other computer to come back…")
+            self.session_link.active = False
+            self.session_link.update()
+        elif phase == "active":
+            self.status_dot.set_color(GREEN, pulse=True)
+            self.status_title.setText("Session active")
+            self.status_detail.setText("Press Ctrl+Alt+Q to move control.")
+            self.stack.setCurrentIndex(1)
+        elif phase == "stopping":
+            self.status_dot.set_color(AMBER, pulse=True)
+            self.status_title.setText("Stopping…")
+        elif phase == "error":
+            self.status_dot.set_color(RED)
+            self.status_title.setText("Could not start")
+            self.status_detail.setText(detail or "Check the message and try again.")
+
+    def _on_phase(self, phase: str, detail: str) -> None:
+        self._set_phase(phase, detail)
+
+    def _on_connected(self, name: str, w: int, h: int) -> None:
+        self.peer_name = name
+        self.peer_w, self.peer_h = w, h
+        self.settings.setValue("peer_w", w)
+        self.settings.setValue("peer_h", h)
+        self.peer_pill.set(f"{name} · {w}×{h}", GREEN)
+        self.session_title.setText(f"Sharing with {name}")
+        self.session_sub.setText("Push firmly past the shared edge, or press Ctrl+Alt+Q.")
+        self.session_link.set_data(self.placement_seg.value() or "off", name,
+                                   parse_size(self.screen_edit.text()) or (1920, 1080),
+                                   (w, h), active=True)
+        if _edge_for_placement(self.placement_seg.value() or "off"):
+            self.session_sub.setText(
+                "Push firmly past the shared edge, or press Ctrl+Alt+Q.")
+        else:
+            self.session_sub.setText(
+                "Press Ctrl+Alt+Q to hand control over or take it back.")
+        self._set_phase("active")
+        self._on_state("idle")
+
+    def _on_state(self, state: str) -> None:
+        self.control_state = state
+        peer = self.peer_name or self._peer_label()
+        edge = _edge_for_placement(self.placement_seg.value() or "off")
+        if state == "idle":
+            self.session_state.setText("Control is on this machine")
+            if edge:
+                self.session_detail.setText(
+                    "Push firmly past the shared edge, or press "
+                    f"Ctrl+Alt+Q, to start controlling {peer}.")
+            else:
+                self.session_detail.setText(
+                    f"Press Ctrl+Alt+Q (or the button below) to start controlling {peer}.")
+            self.handover_btn.setText(f"Hand control to {peer}")
+            self.handover_btn.setEnabled(True)
+            self.status_dot.set_color(GREEN, pulse=True)
+            self.status_title.setText("Control is here")
+        elif state == "sending":
+            self.session_state.setText(f"Controlling {peer}")
+            if edge:
+                self.session_detail.setText(
+                    "Your keyboard and mouse are driving the other screen. "
+                    "Move back across the shared edge or press Ctrl+Alt+Q "
+                    "to bring control back.")
+            else:
+                self.session_detail.setText(
+                    "Your keyboard and mouse are driving the other screen. "
+                    "Press Ctrl+Alt+Q to bring control back.")
+            self.handover_btn.setText("Bring control back")
+            self.handover_btn.setEnabled(True)
+            self.status_dot.set_color(ACCENT_2, pulse=True)
+            self.status_title.setText(f"Controlling {peer}")
+        elif state == "receiving":
+            self.session_state.setText(f"{peer} is in control")
+            self.session_detail.setText(
+                "Your local input is paused while the other machine drives this screen. "
+                "Press Ctrl+Alt+Q to take control back.")
+            self.handover_btn.setText("Take control back")
+            self.handover_btn.setEnabled(True)
+            self.status_dot.set_color(AMBER, pulse=True)
+            self.status_title.setText(f"{peer} is in control")
+
+    def _on_rtt(self, ms: int) -> None:
+        color = GREEN if ms < 20 else AMBER if ms < 60 else RED
+        self.latency_pill.set(f"RTT {ms} ms", color)
+
+    def _on_failed(self, message: str) -> None:
+        self.error_label.setText(message)
+        self.error_label.setVisible(True)
+        self._append_log(f"Error: {message}")
+        self._set_phase("error", message)
+        self.stack.setCurrentIndex(0)
+        self.start_btn.setEnabled(True)
+
+    def _on_finished(self) -> None:
+        self.runner = None
+        self.node = None
+        if self.phase not in ("error",):
+            self._set_phase("idle")
+        self.session_link.active = False
+        self.session_link.update()
+        self.handover_btn.setEnabled(False)
+        self.stop_btn.setEnabled(True)
+        self.latency_pill.set("RTT —", FAINT)
+        self.start_btn.setEnabled(True)
+
+    # -- actions ------------------------------------------------------------
+    def _start(self) -> None:
+        self.error_label.setVisible(False)
+        role = self.role_seg.value() or "serve"
+        mac = self._peer_mac()
+        if role == "connect" and not mac:
+            self._show_error("Choose a paired computer to connect to.")
+            return
+        screen = parse_size(self.screen_edit.text())
+        if not screen:
+            detected = detect_screen()
+            if detected:
+                screen = detected
+                self.screen_edit.setText(f"{screen[0]}x{screen[1]}")
+            else:
+                self._show_error("Enter this screen's resolution, e.g. 1920x1080.")
+                return
+        channel = int(self.channel_combo.currentData() or 12)
+        edge = _edge_for_placement(self.placement_seg.value() or "off")
+        self._save_settings()
+        self._log_lines.clear()
+        self.log_view.clear()
+        self._append_log("Starting session…")
+        edge_delay, edge_push = self._edge_tuning()
+        self._append_log(f"Local screen {screen[0]}×{screen[1]}, edge {edge or 'hotkey only'}, channel {channel}.")
+        if edge:
+            self._append_log(
+                f"Edge resistance: {edge_push} counts, {edge_delay} ms"
+                + (" (instant)." if not edge_delay and not edge_push else "."))
+        self.stack.setCurrentIndex(1)
+        self.session_title.setText("Starting session")
+        self.session_sub.setText("Setting up Bluetooth and virtual input…")
+        self.session_link.set_data(self.placement_seg.value() or "off", self._peer_label(),
+                                   screen, (self.peer_w, self.peer_h) if self.peer_w else None,
+                                   active=False)
+        self._set_phase("starting")
+        cfg = SessionConfig(
+            role=role, peer=mac, edge=edge, channel=channel, screen=screen,
+            keyboard=self.kbd_combo.currentData(),
+            mouse=self.mouse_combo.currentData(),
+            edge_delay_ms=edge_delay,
+            edge_push=edge_push,
+        )
+        self.runner = SessionRunner(self.bridge, cfg)
+        self.runner.start()
+
+    def _stop(self) -> None:
+        if self.runner is None:
+            return
+        self._append_log("Stopping session…")
+        self._set_phase("stopping")
+        self.stop_btn.setEnabled(False)
+        self.runner.stop()
+        QTimer.singleShot(1200, lambda: self.stop_btn.setEnabled(True))
+
+    def _toggle_control(self) -> None:
+        node = self.runner.node if self.runner is not None else self.node
+        if node is not None:
+            node.toggle_control()
+
+    def _show_error(self, message: str) -> None:
+        self.error_label.setText(message)
+        self.error_label.setVisible(True)
+        self.stack.setCurrentIndex(0)
+
+    def closeEvent(self, event) -> None:
+        self._save_settings()
+        self.settings.setValue("geometry", self.saveGeometry())
+        if self.runner is not None:
+            self.runner.stop()
+            self.runner.thread.join(timeout=1.2)
+        super().closeEvent(event)
+
+
+# --------------------------------------------------------------------------- #
+# Entry point
+# --------------------------------------------------------------------------- #
+def main(argv: list[str] | None = None) -> int:
+    argv = list(sys.argv if argv is None else argv)
+    app = QApplication(argv)
+    app.setApplicationName(APP_NAME)
+    app.setApplicationDisplayName(APP_NAME)
+    app.setOrganizationName("btkvm")
+    app.setStyle("Fusion")
+
+    # Dark palette avoids white flashes in native widgets.
+    from PySide6.QtGui import QPalette
+    pal = QPalette()
+    pal.setColor(QPalette.Window, QColor(BG))
+    pal.setColor(QPalette.Base, QColor(CARD_2))
+    pal.setColor(QPalette.Text, QColor(TEXT))
+    pal.setColor(QPalette.WindowText, QColor(TEXT))
+    pal.setColor(QPalette.Button, QColor(CARD))
+    pal.setColor(QPalette.ButtonText, QColor(TEXT))
+    pal.setColor(QPalette.Highlight, QColor(ACCENT))
+    pal.setColor(QPalette.HighlightedText, QColor("white"))
+    app.setPalette(pal)
+
+    icon_path = Path(__file__).resolve().parent.parent / "assets" / "btkvm.svg"
+    if icon_path.exists():
+        app.setWindowIcon(QIcon(str(icon_path)))
+
+    app.setStyleSheet(STYLE)
+    win = MainWindow()
+    win.show()
+
+    # Optional screenshot mode for docs / headless smoke tests.
+    if "--screenshot" in argv:
+        out = argv[argv.index("--screenshot") + 1] if len(argv) > argv.index("--screenshot") + 1 else "btkvm-gui.png"
+        def snap():
+            win.grab().save(out)
+            app.quit()
+        QTimer.singleShot(600, snap)
+
+    return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,5 @@
+# btkvm: let the locally logged-in user read /dev/input/event* and write /dev/uinput.
+# Install:  sudo cp scripts/60-btkvm.rules /etc/udev/rules.d/
+#           sudo udevadm control --reload-rules && sudo udevadm trigger --action=change
+SUBSYSTEM=="input", KERNEL=="event*", TAG+="uaccess"
+SUBSYSTEM=="misc",  KERNEL=="uinput", TAG+="uaccess"
