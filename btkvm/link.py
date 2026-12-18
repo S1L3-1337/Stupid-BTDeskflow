@@ -622,6 +622,25 @@ class LinkManager:
         finally:
             stop.set()
 
+    def retry_now(self, label: str) -> None:
+        """Manually ask for a carrier to be (re)established right now."""
+        rt = self._active_transport
+        if rt is None or self._closed or self._abort.is_set():
+            return
+        if label in rt.live_labels():
+            return
+        if self.cfg.role == "serve":
+            self._ensure_listeners()
+            srv = self.listeners.get(label)
+            if srv is not None:
+                self._start_attach_worker(label, srv, rt)
+        elif label == "Wi-Fi":
+            host = self.cfg.wifi_host or self._peer_wifi_host
+            if host:
+                self._attach_client_path(label, rt)
+        elif label == "Bluetooth" and self.cfg.bt_mac:
+            self._attach_client_path(label, rt)
+
     def close(self) -> None:
         self._abort.set()
         self._maintenance_stop.set()

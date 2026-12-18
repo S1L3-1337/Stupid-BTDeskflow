@@ -831,6 +831,8 @@ class PreferencesDialog(QDialog):
             geo = QSettings("btkvm", "gui").value("prefs_geometry")
             if geo is not None:
                 self.restoreGeometry(geo)
+            if self.width() < 620 or self.height() < 520:
+                self.resize(680, 560)
         effect = QGraphicsOpacityEffect(self)
         effect.setOpacity(0.0)
         self.setGraphicsEffect(effect)
@@ -1760,7 +1762,7 @@ class MainWindow(QMainWindow):
 
     def _build_bt_card(self) -> QWidget:
         card, lay = self._card()
-        lay.addWidget(self._section("Bluetooth link"))
+        lay.addWidget(self._section("Link status"))
         self.bt_name = QLabel("No peer selected")
         self.bt_name.setObjectName("H3")
         lay.addWidget(self.bt_name)
@@ -1768,10 +1770,18 @@ class MainWindow(QMainWindow):
         self.bt_detail.setObjectName("Faint")
         self.bt_detail.setWordWrap(True)
         lay.addWidget(self.bt_detail)
+        buttons = QHBoxLayout()
+        buttons.setSpacing(6)
         self.reconnect_btn = QPushButton("Reconnect Bluetooth")
         self.reconnect_btn.setCursor(Qt.PointingHandCursor)
         self.reconnect_btn.clicked.connect(self._reconnect_bt)
-        lay.addWidget(self.reconnect_btn)
+        self.wifi_reconnect_btn = QPushButton("Reconnect Wi-Fi")
+        self.wifi_reconnect_btn.setCursor(Qt.PointingHandCursor)
+        self.wifi_reconnect_btn.clicked.connect(self._reconnect_wifi)
+        self.wifi_reconnect_btn.setEnabled(False)
+        buttons.addWidget(self.reconnect_btn)
+        buttons.addWidget(self.wifi_reconnect_btn)
+        lay.addLayout(buttons)
         return card
 
     def _build_tips_card(self) -> QWidget:
@@ -1983,6 +1993,16 @@ class MainWindow(QMainWindow):
                 f"{mac}\nPair the machines in System Settings → Bluetooth.")
             self.reconnect_btn.setEnabled(False)
 
+    def _reconnect_wifi(self) -> None:
+        if self.runner is None or self.runner.link is None:
+            self._append_log("Start a session first, then retry the Wi-Fi link.")
+            return
+        self._append_log("Retrying the Wi-Fi link…")
+        threading.Thread(
+            target=self.runner.link.retry_now, args=("Wi-Fi",),
+            daemon=True, name="btkvm-retry-wifi",
+        ).start()
+
     def _reconnect_bt(self) -> None:
         mac = self._peer_mac()
         if not mac or self._bt_reconnecting:
@@ -2102,11 +2122,11 @@ class MainWindow(QMainWindow):
         side = None
         if self.phase == "active":
             if self.control_state == "sending":
-                # Input lands on the peer's screen.
-                side = "peer"
-            elif self.control_state == "receiving":
-                # Input lands on this machine's screen.
+                # The physical keyboard & mouse are on this machine.
                 side = "local"
+            elif self.control_state == "receiving":
+                # The other machine holds the keyboard & mouse.
+                side = "peer"
         self.session_link.set_data(placement, peer, screen, peer_size,
                                    active=self.phase == "active",
                                    active_side=side)
@@ -2215,39 +2235,39 @@ class MainWindow(QMainWindow):
             if edge:
                 self.session_detail.setText(
                     "Push firmly past the shared edge, or press "
-                    f"Ctrl+Alt+Q, to move the keyboard & mouse to {peer}.")
+                    f"Ctrl+Alt+Q, to hand the keyboard & mouse to {peer}.")
             else:
                 self.session_detail.setText(
-                    f"Press Ctrl+Alt+Q (or the button below) to move the "
+                    f"Press Ctrl+Alt+Q (or the button below) to hand the "
                     f"keyboard & mouse to {peer}.")
-            self.handover_btn.setText(f"Move to {peer}")
+            self.handover_btn.setText(f"Hand to {peer}")
             self.handover_btn.setEnabled(True)
             self.status_dot.set_color(GREEN, pulse=True)
             self.status_title.setText("Keyboard & mouse here")
         elif state == "sending":
-            self.session_state.setText(f"{peer} has the keyboard & mouse")
+            self.session_state.setText("This machine has the keyboard & mouse")
             if edge:
                 self.session_detail.setText(
-                    "The keyboard & mouse are now on the other screen. "
+                    "Your keyboard & mouse are driving the other screen. "
                     "Move back across the shared edge or press Ctrl+Alt+Q "
                     "to bring them back.")
             else:
                 self.session_detail.setText(
-                    "The keyboard & mouse are now on the other screen. "
+                    "Your keyboard & mouse are driving the other screen. "
                     "Press Ctrl+Alt+Q to bring them back.")
             self.handover_btn.setText("Bring them back")
             self.handover_btn.setEnabled(True)
             self.status_dot.set_color(ACCENT_2, pulse=True)
-            self.status_title.setText(f"Keyboard & mouse on {peer}")
+            self.status_title.setText("Keyboard & mouse here")
         elif state == "receiving":
-            self.session_state.setText("This machine has the keyboard & mouse")
+            self.session_state.setText(f"{peer} has the keyboard & mouse")
             self.session_detail.setText(
-                "The keyboard & mouse are here now. Press Ctrl+Alt+Q to "
-                "move them back to the other machine.")
-            self.handover_btn.setText("Move them back")
+                "The other machine's keyboard & mouse are driving this screen. "
+                "Press Ctrl+Alt+Q to take them back.")
+            self.handover_btn.setText("Take them back")
             self.handover_btn.setEnabled(True)
             self.status_dot.set_color(AMBER, pulse=True)
-            self.status_title.setText("Keyboard & mouse here")
+            self.status_title.setText(f"Keyboard & mouse on {peer}")
         self._update_placement_visual()
         self._refresh_tray()
 
@@ -2392,15 +2412,17 @@ class MainWindow(QMainWindow):
         self.raise_()
 
     def _refresh_tray(self) -> None:
+        active = self.runner is not None and self.phase not in ("idle", "error")
+        if hasattr(self, "wifi_reconnect_btn"):
+            self.wifi_reconnect_btn.setEnabled(active)
         if self.tray is None:
             return
-        active = self.runner is not None and self.phase not in ("idle", "error")
         self.act_start_stop.setText("Stop sharing" if active else "Start sharing")
         self.act_start_stop.setEnabled(True)
         if self.control_state == "sending":
-            status = f"Keyboard & mouse on {self.peer_name or 'peer'}"
-        elif self.control_state == "receiving":
             status = "Keyboard & mouse on this machine"
+        elif self.control_state == "receiving":
+            status = f"Keyboard & mouse on {self.peer_name or 'peer'}"
         elif self.phase == "active":
             status = "Session active"
         elif self.phase in ("waiting", "connecting", "reconnecting"):
@@ -2426,7 +2448,12 @@ class MainWindow(QMainWindow):
 
     def _quit_app(self) -> None:
         self._force_quit = True
+        if self.runner is not None:
+            self.runner.stop()
         self.close()
+        app = QApplication.instance()
+        if app is not None:
+            QTimer.singleShot(30, app.quit)
 
     def changeEvent(self, event) -> None:
         if (event.type() == QEvent.Type.WindowStateChange and self.isMinimized()
