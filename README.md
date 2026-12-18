@@ -216,10 +216,10 @@ virtual input devices from the other machine.
   only the buttons.
 - **Active machine:** during a session the diagram highlights the machine
   whose screen the keyboard & mouse are currently driving (a glowing monitor
-  with “ACTIVE”): the remote machine glows while you send, and this machine
-  glows while you receive — both GUIs agree. The **Link status** card shows
-  the same and has **Reconnect Bluetooth** and **Reconnect Wi-Fi** buttons
-  for retrying either carrier manually.
+  with “ACTIVE”), and both GUIs agree. When you stop driving the other
+  machine, control returns to this machine on both displays. The **Link
+  status** card shows the same and has **Reconnect Bluetooth** and
+  **Reconnect Wi-Fi** buttons for retrying either carrier manually.
 
 For documentation/CI you can render the window without a display:
 

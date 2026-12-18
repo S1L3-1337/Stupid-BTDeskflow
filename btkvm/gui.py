@@ -831,8 +831,13 @@ class PreferencesDialog(QDialog):
             geo = QSettings("btkvm", "gui").value("prefs_geometry")
             if geo is not None:
                 self.restoreGeometry(geo)
-            if self.width() < 620 or self.height() < 520:
-                self.resize(680, 560)
+        screen = QApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            self.resize(min(self.width(), max(avail.width() - 40, 400)),
+                        min(self.height(), max(avail.height() - 40, 300)))
+        if self.width() < 620 or self.height() < 520:
+            self.resize(680, 560)
         effect = QGraphicsOpacityEffect(self)
         effect.setOpacity(0.0)
         self.setGraphicsEffect(effect)
@@ -1448,6 +1453,8 @@ class MainWindow(QMainWindow):
         self._force_quit = False
         self._start_minimized = False
         self.tray: QSystemTrayIcon | None = None
+        self.focus: str | None = None   # "local" | "peer" — where input lands
+        self._prev_control_state = ""
 
         theme = str(QSettings("btkvm", "gui").value("theme", "dark"))
         set_theme(theme != "light")
@@ -2119,14 +2126,7 @@ class MainWindow(QMainWindow):
         screen = parse_size(self.screen_edit.text()) or detect_screen() or (1920, 1080)
         peer_size = (self.peer_w, self.peer_h) if self.peer_w and self.peer_h else None
         self.link.set_data(placement, peer, screen, peer_size, active=False)
-        side = None
-        if self.phase == "active":
-            if self.control_state == "sending":
-                # Input lands on the peer's screen.
-                side = "peer"
-            elif self.control_state == "receiving":
-                # Input lands on this machine's screen.
-                side = "local"
+        side = self.focus if self.phase == "active" else None
         self.session_link.set_data(placement, peer, screen, peer_size,
                                    active=self.phase == "active",
                                    active_side=side)
@@ -2209,6 +2209,8 @@ class MainWindow(QMainWindow):
     def _on_connected(self, name: str, w: int, h: int) -> None:
         self.peer_name = name
         self.peer_w, self.peer_h = w, h
+        self.focus = None
+        self._prev_control_state = ""
         self.settings.setValue("peer_w", w)
         self.settings.setValue("peer_h", h)
         self.peer_pill.set(f"{name} · {w}×{h}", GREEN)
@@ -2227,44 +2229,72 @@ class MainWindow(QMainWindow):
         self._on_state("idle")
 
     def _on_state(self, state: str) -> None:
+        prev = self.control_state
+        if state == "sending":
+            self.focus = "peer"          # input lands on the peer's screen
+        elif state == "receiving":
+            self.focus = "local"         # input lands on this machine's screen
+        elif state == "idle":
+            if prev == "sending":
+                self.focus = "local"     # the sender kept its own screen
+            elif prev == "receiving":
+                self.focus = "peer"      # the remote machine kept its own screen
         self.control_state = state
         peer = self.peer_name or self._peer_label()
         edge = _edge_for_placement(self.placement_seg.value() or "off")
+
         if state == "idle":
-            self.session_state.setText("Keyboard & mouse are on this machine")
-            if edge:
+            if self.focus == "peer":
+                self.session_state.setText(f"{peer} has the keyboard & mouse")
                 self.session_detail.setText(
-                    "Push firmly past the shared edge, or press "
-                    f"Ctrl+Alt+Q, to move the keyboard & mouse to {peer}.")
+                    f"The other machine holds the keyboard & mouse. Press "
+                    f"Ctrl+Alt+Q to take them back.")
+                self.status_dot.set_color(AMBER)
+                self.status_title.setText(f"Keyboard & mouse on {peer}")
+            elif self.focus == "local":
+                self.session_state.setText("This machine has the keyboard & mouse")
+                if edge:
+                    self.session_detail.setText(
+                        "Push firmly past the shared edge, or press "
+                        f"Ctrl+Alt+Q, to move the keyboard & mouse to {peer}.")
+                else:
+                    self.session_detail.setText(
+                        f"Press Ctrl+Alt+Q (or the button below) to move the "
+                        f"keyboard & mouse to {peer}.")
+                self.status_dot.set_color(GREEN)
+                self.status_title.setText("Keyboard & mouse here")
             else:
+                self.session_state.setText("Press Ctrl+Alt+Q to share")
                 self.session_detail.setText(
-                    f"Press Ctrl+Alt+Q (or the button below) to move the "
-                    f"keyboard & mouse to {peer}.")
-            self.handover_btn.setText(f"Move to {peer}")
+                    "Neither machine has taken control yet.")
+                self.status_dot.set_color(FAINT)
+                self.status_title.setText("No one holding the keyboard & mouse")
+            self.handover_btn.setText(
+                "Take them back" if self.focus == "peer"
+                else f"Move to {peer}" if self.focus == "local"
+                else "Grab the keyboard & mouse")
             self.handover_btn.setEnabled(True)
-            self.status_dot.set_color(GREEN, pulse=True)
-            self.status_title.setText("Keyboard & mouse here")
         elif state == "sending":
             self.session_state.setText(f"{peer} has the keyboard & mouse")
             if edge:
                 self.session_detail.setText(
-                    "The keyboard & mouse are now on the other screen. "
+                    "Your keyboard & mouse are driving the other screen. "
                     "Move back across the shared edge or press Ctrl+Alt+Q "
                     "to bring them back.")
             else:
                 self.session_detail.setText(
-                    "The keyboard & mouse are now on the other screen. "
+                    "Your keyboard & mouse are driving the other screen. "
                     "Press Ctrl+Alt+Q to bring them back.")
             self.handover_btn.setText("Bring them back")
             self.handover_btn.setEnabled(True)
             self.status_dot.set_color(ACCENT_2, pulse=True)
             self.status_title.setText(f"Keyboard & mouse on {peer}")
-        elif state == "receiving":
+        else:  # receiving
             self.session_state.setText("This machine has the keyboard & mouse")
             self.session_detail.setText(
-                "The other machine's keyboard & mouse are driving this screen. "
-                "Press Ctrl+Alt+Q to take them back.")
-            self.handover_btn.setText("Take them back")
+                "The keyboard & mouse are here now. Press Ctrl+Alt+Q to "
+                "move them back to the other machine.")
+            self.handover_btn.setText("Move them back")
             self.handover_btn.setEnabled(True)
             self.status_dot.set_color(AMBER, pulse=True)
             self.status_title.setText("Keyboard & mouse here")
@@ -2286,6 +2316,8 @@ class MainWindow(QMainWindow):
     def _on_finished(self) -> None:
         self.runner = None
         self.node = None
+        self.focus = None
+        self._prev_control_state = ""
         if self.phase not in ("error",):
             self._set_phase("idle")
         self.session_link.active = False
@@ -2409,8 +2441,22 @@ class MainWindow(QMainWindow):
     def _show_window(self) -> None:
         if not self.isVisible():
             self.showNormal()
+        self._fit_to_screen()
         self.activateWindow()
         self.raise_()
+
+    def _fit_to_screen(self) -> None:
+        screen = QApplication.primaryScreen()
+        if screen is None:
+            return
+        avail = screen.availableGeometry()
+        width = min(self.width(), avail.width() - 24)
+        height = min(self.height(), avail.height() - 24)
+        width = max(width, 400)
+        height = max(height, 300)
+        x = max(avail.left(), min(self.x(), avail.right() - width))
+        y = max(avail.top(), min(self.y(), avail.bottom() - height))
+        self.setGeometry(x, y, width, height)
 
     def _refresh_tray(self) -> None:
         active = self.runner is not None and self.phase not in ("idle", "error")
@@ -2420,9 +2466,9 @@ class MainWindow(QMainWindow):
             return
         self.act_start_stop.setText("Stop sharing" if active else "Start sharing")
         self.act_start_stop.setEnabled(True)
-        if self.control_state == "sending":
+        if self.focus == "peer":
             status = f"Keyboard & mouse on {self.peer_name or 'peer'}"
-        elif self.control_state == "receiving":
+        elif self.focus == "local":
             status = "Keyboard & mouse on this machine"
         elif self.phase == "active":
             status = "Session active"
@@ -2519,6 +2565,7 @@ def main(argv: list[str] | None = None) -> int:
     app.setStyleSheet(STYLE)
     win.setup_tray()
     win.show()
+    win._fit_to_screen()
     if hidden and win.tray is not None:
         win.hide()
 
