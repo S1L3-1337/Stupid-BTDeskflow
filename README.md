@@ -1,5 +1,8 @@
 # btkvm — Deskflow-style keyboard/mouse sharing over Bluetooth
 
+[![tests](https://github.com/S1L3-1337/Stupid-BTDeskflow/actions/workflows/tests.yml/badge.svg)](https://github.com/S1L3-1337/Stupid-BTDeskflow/actions/workflows/tests.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 Share one physical keyboard and mouse between two Linux machines by sending
 input events over a Bluetooth RFCOMM link instead of Wi-Fi. The pointer can
 cross a configured screen edge, or control can be handed over with a hotkey.
