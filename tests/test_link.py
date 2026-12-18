@@ -200,6 +200,111 @@ class TestLinkManager(unittest.TestCase):
         _close_link(server_link)
         _close_link(client_link)
 
+
+    def test_lost_carrier_is_reattached_automatically(self):
+        wifi_port = _free_port()
+        bt_port = {}
+
+        def fake_listen_rfcomm(channel=12):
+            srv = transport.listen_tcp("127.0.0.1", 0)
+            bt_port["port"] = srv.getsockname()[1]
+            return srv
+
+        def fake_connect_rfcomm(mac, channel=12, timeout=20.0, cancel=None):
+            port = bt_port.get("port")
+            if port is None:
+                raise OSError("Bluetooth test listener is not ready")
+            return transport.connect_tcp(
+                "127.0.0.1", port, timeout=timeout, cancel=cancel)
+
+        server_cfg = link.LinkConfig(
+            role="serve", use_bt=True, use_wifi=True,
+            wifi_host="127.0.0.1", wifi_port=wifi_port)
+        client_cfg = link.LinkConfig(
+            role="connect", use_bt=True, use_wifi=True,
+            bt_mac="00:11:22:33:44:55", wifi_host="127.0.0.1",
+            wifi_port=wifi_port)
+
+        with mock.patch.object(
+                transport, "listen_rfcomm", side_effect=fake_listen_rfcomm), \
+                mock.patch.object(
+                    transport, "connect_rfcomm",
+                    side_effect=fake_connect_rfcomm):
+            (server_link, _, server_labels), \
+                (client_link, _, client_labels), \
+                _, _ = self._open_pair(server_cfg, client_cfg)
+            self.assertEqual(server_labels, ["Bluetooth", "Wi-Fi"])
+            self.assertEqual(client_labels, ["Bluetooth", "Wi-Fi"])
+
+            for path in client_link._paths:
+                if path.label == "Wi-Fi":
+                    path.transport.close()
+
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                if (server_link.live_labels() == ["Bluetooth", "Wi-Fi"]
+                        and client_link.live_labels()
+                        == ["Bluetooth", "Wi-Fi"]):
+                    break
+                time.sleep(0.1)
+            self.assertEqual(server_link.live_labels(),
+                             ["Bluetooth", "Wi-Fi"])
+            self.assertEqual(client_link.live_labels(),
+                             ["Bluetooth", "Wi-Fi"])
+
+            frame = proto.key(30, 1)
+            client_link.send_frame(frame)
+            self.assertEqual(
+                server_link.recv_frame(timeout=2.0), _expected_frame(frame))
+            _close_link(server_link)
+            _close_link(client_link)
+
+
+    def test_missing_wifi_target_is_discovered_from_peer(self):
+        wifi_port = _free_port()
+        bt_port = {}
+
+        def fake_listen_rfcomm(channel=12):
+            srv = transport.listen_tcp("127.0.0.1", 0)
+            bt_port["port"] = srv.getsockname()[1]
+            return srv
+
+        def fake_connect_rfcomm(mac, channel=12, timeout=20.0, cancel=None):
+            port = bt_port.get("port")
+            if port is None:
+                raise OSError("Bluetooth test listener is not ready")
+            return transport.connect_tcp(
+                "127.0.0.1", port, timeout=timeout, cancel=cancel)
+
+        server_cfg = link.LinkConfig(
+            role="serve", use_bt=True, use_wifi=True,
+            wifi_host="127.0.0.1", wifi_port=wifi_port)
+        client_cfg = link.LinkConfig(
+            role="connect", use_bt=True, use_wifi=True,
+            bt_mac="00:11:22:33:44:55", wifi_host="",
+            wifi_port=wifi_port)
+
+        with mock.patch.object(
+                transport, "listen_rfcomm", side_effect=fake_listen_rfcomm), \
+                mock.patch.object(
+                    transport, "connect_rfcomm",
+                    side_effect=fake_connect_rfcomm):
+            (server_link, _, _), (client_link, _, _), _, _ = self._open_pair(
+                server_cfg, client_cfg)
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                if (server_link.live_labels() == ["Bluetooth", "Wi-Fi"]
+                        and client_link.live_labels()
+                        == ["Bluetooth", "Wi-Fi"]):
+                    break
+                time.sleep(0.1)
+            self.assertEqual(server_link.live_labels(),
+                             ["Bluetooth", "Wi-Fi"])
+            self.assertEqual(client_link.live_labels(),
+                             ["Bluetooth", "Wi-Fi"])
+            _close_link(server_link)
+            _close_link(client_link)
+
     def test_two_carriers_labels_and_deduplicated_delivery(self):
         wifi_port = _free_port()
         bt_port = {}

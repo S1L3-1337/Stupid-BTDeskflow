@@ -22,6 +22,26 @@ class LinkError(Exception):
     pass
 
 
+def local_lan_ip() -> str:
+    """Best-effort primary IPv4 address (no packets are sent)."""
+    for target in (("192.0.2.1", 9), ("8.8.8.8", 80)):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.connect(target)
+                ip = sock.getsockname()[0]
+            if ip and not ip.startswith("127."):
+                return ip
+        except OSError:
+            pass
+    try:
+        ip = socket.gethostbyname(socket.gethostname())
+        if ip and not ip.startswith("127."):
+            return ip
+    except OSError:
+        pass
+    return ""
+
+
 def parse_wifi_address(value: str,
                        default_port: int = DEFAULT_WIFI_PORT) -> tuple[str, int]:
     """Parse HOST, HOST:PORT, PORT or [IPv6]:PORT without guessing."""
@@ -96,6 +116,14 @@ class LinkManager:
         self.info = dict(info)
         self.path_labels = self._path_labels()
         self.info["paths"] = list(self.path_labels)
+        self.wifi_ip = (
+            cfg.wifi_host
+            if cfg.role == "serve"
+            and cfg.wifi_host not in ("", "0.0.0.0", "::")
+            else local_lan_ip()
+        )
+        self.info["wifi_ip"] = self.wifi_ip
+        self.info["wifi_port"] = cfg.wifi_port
         self.session_id = secrets.token_hex(8) if cfg.role == "connect" else ""
         if self.session_id:
             self.info["session"] = self.session_id
@@ -107,6 +135,14 @@ class LinkManager:
         self._closed = False
         self._abort = threading.Event()
         self._lock = threading.Lock()
+        self._active_transport = None
+        self._active_session = ""
+        self._peer_wifi_host = ""
+        self._peer_wifi_port = cfg.wifi_port
+        self._maintenance_thread: threading.Thread | None = None
+        self._maintenance_stop = threading.Event()
+        self._attach_workers: dict[str, tuple[threading.Thread, threading.Event]] = {}
+        self._retry_log_at: dict[str, float] = {}
 
     @staticmethod
     def _path_labels_for(use_bt: bool, use_wifi: bool) -> list[str]:
@@ -151,9 +187,11 @@ class LinkManager:
                     srv = transport.listen_tcp(bind_host, self.cfg.wifi_port)
                     srv.settimeout(0.4)
                     self.listeners["Wi-Fi"] = srv
+                    reachable = self.wifi_ip or bind_host
                     self._log(
                         f"Listening for Wi-Fi on {bind_host}:"
-                        f"{self.cfg.wifi_port}…")
+                        f"{self.cfg.wifi_port} "
+                        f"(peer can use {reachable}:{self.cfg.wifi_port})…")
                 except Exception as ex:
                     self.listener_errors["Wi-Fi"] = ex
                     self._log(f"Wi-Fi listener unavailable: {ex}")
@@ -335,10 +373,33 @@ class LinkManager:
         if self._closed:
             raise ConnectionAbortedError("link closed")
         if self.cfg.role == "serve":
-            return self._open_server()
-        self.session_id = secrets.token_hex(8)
-        self.info["session"] = self.session_id
-        return self._open_client()
+            result = self._open_server()
+        else:
+            self.session_id = secrets.token_hex(8)
+            self.info["session"] = self.session_id
+            initial = list(self.path_labels)
+            if self.cfg.use_bt and self.cfg.use_wifi and not self.cfg.wifi_host:
+                # Discover the server's Wi-Fi address after Bluetooth connects.
+                initial = [label for label in initial if label != "Wi-Fi"]
+            self.info["paths"] = initial
+            result = self._open_client(initial)
+        trans, peer, labels = result
+        self._active_transport = trans
+        if self.cfg.role == "serve":
+            self._active_session = str(peer.get("session", ""))
+        else:
+            self._active_session = self.session_id
+            self.info["paths"] = list(self.path_labels)
+        peer_ip = str(peer.get("wifi_ip", "") or "")
+        if peer_ip:
+            self._peer_wifi_host = peer_ip
+        try:
+            self._peer_wifi_port = int(peer.get("wifi_port",
+                                                self.cfg.wifi_port))
+        except (TypeError, ValueError):
+            self._peer_wifi_port = self.cfg.wifi_port
+        self._start_maintenance(trans)
+        return result
 
     def _open_server(self):
         listeners = self._ensure_listeners()
@@ -373,21 +434,22 @@ class LinkManager:
                     ordered, on_log=self._log, on_paths=self.on_paths),
                 peer, labels)
 
-    def _open_client(self):
-        if not self.cfg.use_bt and not self.cfg.use_wifi:
+    def _open_client(self, initial_labels: list[str]):
+        if not initial_labels:
             raise LinkError("select Bluetooth, Wi-Fi, or both")
-        if self.cfg.use_wifi and not self.cfg.wifi_host:
+        if ("Wi-Fi" in initial_labels and self.cfg.use_wifi
+                and not self.cfg.wifi_host):
             raise LinkError("enter the other computer's Wi-Fi address")
         results: queue.Queue = queue.Queue()
         stop = threading.Event()
         cancel = _CancelAll(self.cancel, stop, self._abort)
-        if self.cfg.use_bt:
+        if "Bluetooth" in initial_labels:
             threading.Thread(
                 target=self._connect_worker,
                 args=("Bluetooth", stop, cancel, results),
                 daemon=True, name="btkvm-connect-bluetooth",
             ).start()
-        if self.cfg.use_wifi:
+        if "Wi-Fi" in initial_labels:
             threading.Thread(
                 target=self._connect_worker,
                 args=("Wi-Fi", stop, cancel, results),
@@ -395,7 +457,7 @@ class LinkManager:
             ).start()
 
         successes, errors = self._collect(
-            results, len(self.path_labels), stop, use_peer_paths=True)
+            results, len(initial_labels), stop, use_peer_paths=True)
         if not successes:
             if self.cancel.is_set() or self._closed:
                 raise ConnectionAbortedError("link closed")
@@ -411,8 +473,158 @@ class LinkManager:
                     ordered, on_log=self._log, on_paths=self.on_paths),
                 peer, labels)
 
+    # -- live carrier maintenance ------------------------------------------
+    def _start_maintenance(self, rt) -> None:
+        self._maintenance_stop.set()
+        stop = threading.Event()
+        self._maintenance_stop = stop
+        thread = threading.Thread(
+            target=self._maintain, args=(rt, stop), daemon=True,
+            name="btkvm-link-maintenance")
+        self._maintenance_thread = thread
+        thread.start()
+
+    def _retry_log(self, label: str, message: str) -> None:
+        now = time.monotonic()
+        last = self._retry_log_at.get(label, 0.0)
+        if now - last >= 5.0:
+            self._retry_log_at[label] = now
+            self._log(message)
+
+    def _maintain(self, rt, stop: threading.Event) -> None:
+        while (not stop.is_set() and not self.cancel.is_set()
+               and not self._abort.is_set() and not self._closed
+               and not getattr(rt, "_closed", True)):
+            live = set(rt.live_labels())
+            if not live:
+                return
+            for label in self.path_labels:
+                if label in live:
+                    continue
+                if self.cfg.role == "serve":
+                    self._ensure_listeners()
+                    srv = self.listeners.get(label)
+                    if srv is not None:
+                        self._start_attach_worker(label, srv, rt)
+                    continue
+                if label == "Bluetooth":
+                    host = self.cfg.bt_mac
+                    if not host:
+                        continue
+                else:
+                    host = self.cfg.wifi_host or self._peer_wifi_host
+                    if not host:
+                        self._retry_log(
+                            "Wi-Fi", "Wi-Fi address not discovered yet; "
+                            "waiting for an active Bluetooth link")
+                        continue
+                self._retry_log(label, f"Trying to restore the {label} link…")
+                self._attach_client_path(label, rt)
+            if self.cancel.wait(1.0):
+                return
+            if self._abort.wait(0.1):
+                return
+
+    def _start_attach_worker(self, label: str, srv: socket.socket, rt) -> None:
+        with self._lock:
+            existing = self._attach_workers.get(label)
+            if existing is not None and existing[0].is_alive():
+                return
+            stop = threading.Event()
+            thread = threading.Thread(
+                target=self._attach_accept_worker,
+                args=(label, srv, rt, stop), daemon=True,
+                name=f"btkvm-reattach-{label.lower()}",
+            )
+            self._attach_workers[label] = (thread, stop)
+            thread.start()
+
+    def _attach_accept_worker(self, label: str, srv: socket.socket,
+                              rt, stop: threading.Event) -> None:
+        cancel = _CancelAll(self.cancel, stop, self._abort)
+        try:
+            while not stop.is_set() and not cancel.is_set() and not rt._closed:
+                try:
+                    srv.settimeout(0.4)
+                    sock, _addr = srv.accept()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    self._drop_listener(label)
+                    return
+                trans = None
+                try:
+                    sock.settimeout(None)
+                    trans = transport.Transport(sock)
+                    peer = handshake(trans, self.info, True, cancel=cancel,
+                                     timeout=SERVER_HANDSHAKE_TIMEOUT)
+                    if str(peer.get("session", "")) != self._active_session:
+                        trans.close()
+                        trans = None
+                        self._log(f"{label}: rejected reconnect from a "
+                                  "different session")
+                        continue
+                    if rt.add_path(label, trans):
+                        trans = None
+                        return
+                    trans.close()
+                    trans = None
+                    return
+                except BaseException as ex:
+                    if trans is not None:
+                        trans.close()
+                    elif sock is not None:
+                        try:
+                            sock.close()
+                        except OSError:
+                            pass
+                    if stop.is_set() or cancel.is_set():
+                        return
+                    self._log(f"{label}: reconnect attempt failed ({ex})")
+        finally:
+            with self._lock:
+                current = self._attach_workers.get(label)
+                if current is not None and current[0] is threading.current_thread():
+                    self._attach_workers.pop(label, None)
+
+    def _attach_client_path(self, label: str, rt) -> None:
+        stop = threading.Event()
+        cancel = _CancelAll(self.cancel, stop, self._abort)
+        sock = None
+        trans = None
+        try:
+            if label == "Bluetooth":
+                sock = transport.connect_rfcomm(
+                    self.cfg.bt_mac, self.cfg.bt_channel, cancel=cancel)
+            else:
+                host = self.cfg.wifi_host or self._peer_wifi_host
+                sock = transport.connect_tcp(
+                    host, self._peer_wifi_port,
+                    timeout=WIFI_CONNECT_TIMEOUT, cancel=cancel)
+            sock.settimeout(None)
+            trans = transport.Transport(sock)
+            peer = handshake(trans, self.info, False, cancel=cancel)
+            if rt.add_path(label, trans):
+                trans = None
+            else:
+                trans.close()
+                trans = None
+        except BaseException as ex:
+            if trans is not None:
+                trans.close()
+            elif sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+            if not cancel.is_set():
+                self._retry_log(label, f"{label} reconnect failed: {ex}")
+        finally:
+            stop.set()
+
     def close(self) -> None:
         self._abort.set()
+        self._maintenance_stop.set()
         with self._lock:
             if self._closed:
                 return

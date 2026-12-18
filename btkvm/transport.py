@@ -283,14 +283,7 @@ class RedundantTransport:
         self._on_paths = on_paths
         self._threads: list[threading.Thread] = []
         for path in self._paths:
-            for target, name in ((self._sender_loop, "send"),
-                                 (self._reader_loop, "recv")):
-                thread = threading.Thread(
-                    target=target, args=(path,), daemon=True,
-                    name=f"btkvm-{path.label.lower().replace(' ', '-')}-{name}",
-                )
-                self._threads.append(thread)
-                thread.start()
+            self._start_path(path)
 
     def _log(self, msg: str) -> None:
         if self._on_log is not None:
@@ -299,8 +292,36 @@ class RedundantTransport:
             except Exception:
                 pass
 
+    def _start_path(self, path: _Path) -> None:
+        for target, name in ((self._sender_loop, "send"),
+                             (self._reader_loop, "recv")):
+            thread = threading.Thread(
+                target=target, args=(path,), daemon=True,
+                name=f"btkvm-{path.label.lower().replace(' ', '-')}-{name}",
+            )
+            self._threads.append(thread)
+            thread.start()
+
+    def add_path(self, label: str, path_transport: Transport) -> bool:
+        """Attach a newly re-established carrier without interrupting the session."""
+        with self._send_lock:
+            if self._closed:
+                path_transport.close()
+                return False
+            if any(p.label == label and p.is_alive() for p in self._paths):
+                path_transport.close()
+                return False
+            path = _Path(label, path_transport)
+            self._paths.append(path)
+            self._start_path(path)
+        self._log(f"{label} link restored")
+        self._notify_paths()
+        return True
+
     def live_labels(self) -> list[str]:
-        return [p.label for p in self._paths if p.is_alive()]
+        labels = [p.label for p in list(self._paths) if p.is_alive()]
+        order = {"Bluetooth": 0, "Wi-Fi": 1}
+        return sorted(labels, key=lambda label: (order.get(label, 99), label))
 
     def _notify_paths(self) -> None:
         if self._on_paths is None or self._closed:

@@ -25,7 +25,10 @@ the other.
   Bluetooth link's own encryption. The Wi-Fi TCP port is unauthenticated and
   should only be enabled on a trusted LAN or a firewalled network.
 - **Symmetric**: either machine can be the server (`serve` / **Wait for peer**).
-- **Auto-reconnect**: the GUI keeps retrying if the link drops.
+- **Auto-reconnect**: each carrier is supervised continuously. If one carrier
+  drops while the other is active, it is retried in the background and
+  reattached without ending the session. If all carriers drop, the GUI starts
+  the whole link again.
 - **No machine-specific configuration files** — input devices are
   auto-detected, and addresses/ports are selected in the GUI/CLI.
 
@@ -152,9 +155,15 @@ For **Bluetooth + Wi-Fi** or **Wi-Fi only**:
 - On the **Wait for peer** (server) side, leave **Wi-Fi peer** blank to listen
   on all interfaces, or enter a specific local bind address. This side also
   listens for Bluetooth when the mode includes it.
-- On the **Connect to peer** (client) side, enter the server's Wi-Fi IP or
-  hostname in **Wi-Fi peer** (for example `192.168.1.50`). You can also append
-  `:PORT` there to override the port.
+- On the **Connect to peer** (client) side, you can leave **Wi-Fi peer**
+  blank when using **Bluetooth + Wi-Fi**: the server advertises its Wi-Fi
+  address over the active Bluetooth link and the client attaches Wi-Fi
+  automatically. Enter the server's Wi-Fi IP or hostname (for example
+  `192.168.1.50`) only if you want to pin it or use **Wi-Fi only**. You can
+  append `:PORT` there to override the port.
+- **This machine's IPv4 address** is shown under the Wi-Fi fields in
+  **Advanced settings**, and the server also logs the reachable address/port
+  (`peer can use …`) when it starts.
 - Keep **Wi-Fi port** at the default **24801** (or another free port), and use
   the **same Link mode and Wi-Fi port on both sides**.
 - Allow inbound TCP **24801** (or your chosen port) through the server's
@@ -255,7 +264,9 @@ local machine keeps working normally and the link stays idle.
 Add Wi-Fi alongside Bluetooth with `serve --wifi-listen [HOST:]PORT` on the
 waiting side and `connect --wifi HOST[:PORT]` on the client. The default Wi-Fi
 port is **24801**; use the same mode and port on both machines and allow TCP
-24801 (or the chosen port) through the server's firewall.
+24801 (or the chosen port) through the server's firewall. The `serve` output
+prints the reachable Wi-Fi address/port, so you can copy that IP into the
+client's `--wifi` value.
 
 ```bash
 # Machine A (server): Bluetooth RFCOMM channel 12 + Wi-Fi on all interfaces
@@ -275,9 +286,11 @@ python3 -m btkvm connect --wifi-only --wifi <SERVER_WIFI_IP>
 
 `--wifi-only` disables Bluetooth RFCOMM. A Wi-Fi-only `connect` requires
 `--wifi HOST[:PORT]`; a Bluetooth-only `serve` needs no Wi-Fi flags. If one
-carrier cannot connect, the session still starts on the other once it is
-available; when both connect, every input frame is sent over both with
-sequence numbers, the first copy wins, and duplicate/stale copies are dropped.
+carrier cannot connect, the session still starts on the other and the missing
+carrier is retried in the background. When both connect, every input frame is
+sent over both with sequence numbers, the first copy wins, and duplicate/stale
+copies are dropped. A carrier lost during the session is reattached the same
+way while the other carrier keeps working.
 
 ### Handing control over
 
@@ -497,14 +510,14 @@ port) on the server firewall and check that the LAN/router does not block
 client-to-server traffic.
 
 **Only one carrier is working (link shows Bluetooth or Wi-Fi alone)**
-The session is designed to continue on whichever carrier is healthy, so check
-the session log for the lost/failed path. Verify both sides use the same mode
-and Wi-Fi port, the server is listening on the expected address/port, TCP 24801
-is allowed by the firewall, and Bluetooth shows paired/trusted/connected. A
-carrier that failed to connect can be restored by reconnecting; the GUI retries
-the whole configured link if all carriers drop. Fix the failing side's
-host/port/firewall or Bluetooth pairing — the working path alone explains why
-the session still runs.
+The session is designed to continue on whichever carrier is healthy and keeps
+retrying the missing one in the background. Check the session log for the
+lost/failed path. Verify both sides use the same mode and Wi-Fi port, the server
+is listening on the expected address/port, TCP 24801 is allowed by the
+firewall, and Bluetooth shows paired/trusted/connected. Fix the failing side's
+host/port/firewall or Bluetooth pairing; the working path alone explains why
+the session still runs. If the second carrier cannot be reattached, both
+carriers are only retried from scratch once the last one drops.
 
 **Wi-Fi port busy (`Address already in use`) or cannot bind**
 Another btkvm instance (or another service) is already using TCP 24801. Stop

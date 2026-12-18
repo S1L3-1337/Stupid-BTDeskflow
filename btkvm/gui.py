@@ -31,7 +31,7 @@ from . import proto, transport
 from .edge import DEFAULT_EDGE_DELAY_MS, DEFAULT_EDGE_PUSH, EDGE_PRESETS
 from .input_linux import InputSetupError, LocalInput, VirtualInput, list_devices
 from .link import (DEFAULT_WIFI_PORT, LinkConfig, LinkError, LinkManager,
-                   parse_wifi_address)
+                   local_lan_ip, parse_wifi_address)
 from .node import Node
 from .screen import detect_screen, parse_size
 from .session import make_info
@@ -1057,7 +1057,7 @@ class MainWindow(QMainWindow):
             self.transport_combo.addItem(text, value)
         self.wifi_edit = QLineEdit()
         self.wifi_edit.setPlaceholderText(
-            "Client: peer IP/host — server: blank = all interfaces")
+            "Client: leave blank to auto-discover; server: blank = all interfaces")
         self.wifi_edit.setMinimumWidth(160)
         self.wifi_edit.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.wifi_port_edit = QLineEdit()
@@ -1106,20 +1106,27 @@ class MainWindow(QMainWindow):
         adv.addWidget(self.wifi_port_edit, 3, 3)
         adv.addWidget(QLabel("Wi-Fi peer"), 4, 0)
         adv.addWidget(self.wifi_edit, 4, 1, 1, 3)
+        self.wifi_local_label = QLabel(
+            f"This machine's IPv4 address: {local_lan_ip() or 'unavailable'}")
+        self.wifi_local_label.setObjectName("Faint")
+        self.wifi_local_label.setWordWrap(True)
+        adv.addWidget(self.wifi_local_label, 5, 0, 1, 4)
         edge_note = QLabel("Edge switching waits for a deliberate push and a "
                            "brief hold. Choose Firm push if you often work near "
                            "screen borders; Instant restores immediate switching.")
         edge_note.setObjectName("Faint")
         edge_note.setWordWrap(True)
-        adv.addWidget(edge_note, 5, 0, 1, 4)
+        adv.addWidget(edge_note, 6, 0, 1, 4)
         link_note = QLabel(
             "Bluetooth + Wi-Fi sends every input event over both links at once. "
             "The first copy wins, so a busy Wi-Fi network or a Bluetooth "
             "headset can no longer stall the other path. On the waiting "
-            "computer, leave Wi-Fi peer blank to listen on all interfaces.")
+            "computer, leave Wi-Fi peer blank to listen on all interfaces. On "
+            "the connecting computer, leave it blank to learn the server's "
+            "address over Bluetooth automatically.")
         link_note.setObjectName("Faint")
         link_note.setWordWrap(True)
-        adv.addWidget(link_note, 6, 0, 1, 4)
+        adv.addWidget(link_note, 7, 0, 1, 4)
         self.advanced.setVisible(False)
         lay.addWidget(self.advanced)
 
@@ -1390,12 +1397,8 @@ class MainWindow(QMainWindow):
             host, port = parse_wifi_address(text, port)
         except ValueError as ex:
             raise ValueError(str(ex))
-        if role == "connect" and not host:
-            if mode == "wifi":
-                raise ValueError("Enter the other computer's Wi-Fi IP/name.")
-            raise ValueError(
-                "Enter the other computer's Wi-Fi IP/name, or choose "
-                "Bluetooth only.")
+        if role == "connect" and not host and mode == "wifi":
+            raise ValueError("Enter the other computer's Wi-Fi IP/name.")
         return host, port
 
     def _on_paths(self, labels: list) -> None:
@@ -1812,9 +1815,13 @@ class MainWindow(QMainWindow):
             f"Local screen {screen[0]}×{screen[1]}, edge "
             f"{edge or 'hotkey only'}, {mode_text}, RFCOMM channel {channel}.")
         if mode in ("both", "wifi"):
-            self._append_log(
-                f"Wi-Fi {'peer' if role == 'connect' else 'bind'}: "
-                f"{wifi_host or 'all interfaces'}:{wifi_port}.")
+            if role == "connect" and not wifi_host:
+                self._append_log(
+                    "Wi-Fi peer: auto-discover over an active Bluetooth link.")
+            else:
+                self._append_log(
+                    f"Wi-Fi {'peer' if role == 'connect' else 'bind'}: "
+                    f"{wifi_host or 'all interfaces'}:{wifi_port}.")
         if edge:
             self._append_log(
                 f"Edge resistance: {edge_push} counts, {edge_delay} ms"
