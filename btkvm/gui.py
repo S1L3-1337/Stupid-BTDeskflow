@@ -1418,7 +1418,7 @@ class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle(f"{APP_NAME} — {APP_TAGLINE}")
-        self.setMinimumSize(900, 620)
+        self.setMinimumSize(720, 520)
         self.resize(1040, 680)
 
         self.settings = QSettings("btkvm", "gui")
@@ -1502,7 +1502,7 @@ class MainWindow(QMainWindow):
         root = QWidget()
         root.setObjectName("Root")
         root.setAttribute(Qt.WA_StyledBackground, True)
-        self.setCentralWidget(root)
+        root.setMinimumWidth(960)
         outer = QVBoxLayout(root)
         outer.setContentsMargins(24, 20, 24, 20)
         outer.setSpacing(16)
@@ -1558,6 +1558,20 @@ class MainWindow(QMainWindow):
 
         # Right: status column (scrolls if the window is very short)
         body.addWidget(self._build_sidebar())
+
+        # Horizontal fallback: if the window is too narrow, scroll sideways
+        # instead of cutting off the sidebar.
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        scroll.setStyleSheet(
+            "QScrollArea { background: transparent; border: none; }"
+            "QScrollArea > QWidget > QWidget { background: transparent; }")
+        scroll.viewport().setAutoFillBackground(False)
+        scroll.setWidget(root)
+        self.setCentralWidget(scroll)
 
     def _scroll_wrap(self, page: QWidget, *, fit_content: bool = False) -> QScrollArea:
         scroll = QScrollArea()
@@ -1726,7 +1740,7 @@ class MainWindow(QMainWindow):
         lay.addWidget(self._build_tips_card())
         lay.addStretch(1)
         scroll = self._scroll_wrap(panel, fit_content=True)
-        scroll.setFixedWidth(286)
+        scroll.setFixedWidth(264)
         return scroll
 
     def _build_status_card(self) -> QWidget:
@@ -1777,7 +1791,7 @@ class MainWindow(QMainWindow):
         self.bt_detail.setObjectName("Faint")
         self.bt_detail.setWordWrap(True)
         lay.addWidget(self.bt_detail)
-        buttons = QHBoxLayout()
+        buttons = QVBoxLayout()
         buttons.setSpacing(6)
         self.reconnect_btn = QPushButton("Reconnect Bluetooth")
         self.reconnect_btn.setCursor(Qt.PointingHandCursor)
@@ -2249,7 +2263,7 @@ class MainWindow(QMainWindow):
                 self.session_detail.setText(
                     f"The other machine holds the keyboard & mouse. Press "
                     f"Ctrl+Alt+Q to take them back.")
-                self.status_dot.set_color(AMBER)
+                self.status_dot.set_color(GREEN)
                 self.status_title.setText(f"Keyboard & mouse on {peer}")
             elif self.focus == "local":
                 self.session_state.setText("This machine has the keyboard & mouse")
@@ -2296,7 +2310,7 @@ class MainWindow(QMainWindow):
                 "move them back to the other machine.")
             self.handover_btn.setText("Move them back")
             self.handover_btn.setEnabled(True)
-            self.status_dot.set_color(AMBER, pulse=True)
+            self.status_dot.set_color(ACCENT_2, pulse=True)
             self.status_title.setText("Keyboard & mouse here")
         self._update_placement_visual()
         self._refresh_tray()

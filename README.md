@@ -200,7 +200,8 @@ virtual input devices from the other machine.
 - **System tray:** btkvm lives in the tray while sharing. Closing the window
   hides it (the session keeps running); the tray menu and hamburger menu can
   Show, Start/Stop sharing, open Preferences or Quit. Minimizing also hides to
-  the tray when enabled.
+  the tray when enabled. On narrow windows the sidebar (Session, Link status,
+  Quick tips) scrolls sideways instead of being cut off.
 - **Hamburger menu (☰):** the header button has Show, Start/Stop, Preferences
   and Quit.
 - **Preferences:** devices, channel, screen, edge
