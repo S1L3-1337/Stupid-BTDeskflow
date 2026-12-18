@@ -3,9 +3,12 @@ from __future__ import annotations
 
 import argparse
 import sys
+import threading
 
 from . import __version__, proto, transport
 from .edge import DEFAULT_EDGE_DELAY_MS, DEFAULT_EDGE_PUSH
+from .link import (DEFAULT_WIFI_PORT, LinkConfig, LinkError, LinkManager,
+                   parse_wifi_address)
 from .screen import detect_screen, parse_size
 from .session import handshake, make_info
 
@@ -14,7 +17,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="btkvm",
         description="Share a keyboard and mouse between Linux machines over "
-                    "Bluetooth RFCOMM (evdev/uinput, works on Wayland).",
+                    "Bluetooth RFCOMM and/or Wi-Fi TCP (evdev/uinput, Wayland).",
     )
     p.add_argument("-V", "--version", action="version", version=f"btkvm {__version__}")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -27,7 +30,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     def add_common(sp: argparse.ArgumentParser) -> None:
         sp.add_argument("--channel", type=int, default=12,
-                        help="RFCOMM channel (default: 12)")
+                        choices=range(1, 31), metavar="1-30",
+                        help="RFCOMM channel 1-30 (default: 12)")
         sp.add_argument("--edge", choices=("left", "right", "top", "bottom"),
                         help="local screen edge that hands control to the other "
                              "machine (default: hotkey only)")
@@ -53,11 +57,22 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("serve", help="wait for the other machine (start this one first)")
     add_common(sp)
+    sp.add_argument("--wifi-listen", metavar="[HOST:]PORT",
+                    help="also listen for Wi-Fi TCP carriers "
+                         f"(default port {DEFAULT_WIFI_PORT})")
+    sp.add_argument("--wifi-only", action="store_true",
+                    help="use Wi-Fi only (no Bluetooth RFCOMM)")
 
     cp = sub.add_parser("connect", help="connect to the machine running `serve`")
     cp.add_argument("peer", nargs="?",
-                    help="Bluetooth MAC of the server machine (not needed with --tcp)")
+                    help="Bluetooth MAC of the server machine (not needed with "
+                         "--tcp or --wifi-only)")
     add_common(cp)
+    cp.add_argument("--wifi", metavar="HOST[:PORT]",
+                    help="also connect over Wi-Fi TCP (default port "
+                         f"{DEFAULT_WIFI_PORT})")
+    cp.add_argument("--wifi-only", action="store_true",
+                    help="use Wi-Fi only (no Bluetooth RFCOMM)")
     return p
 
 
@@ -157,53 +172,152 @@ def _run_node(sock, info: dict, *, is_server: bool, args, kbd: str, mouse: str) 
     return 0
 
 
+def _parse_wifi_host(value: str,
+                     default_port: int = DEFAULT_WIFI_PORT) -> tuple[str, int]:
+    return parse_wifi_address(value, default_port)
+
+
+def _print_link_error(ex: Exception) -> int:
+    print(f"btkvm: {ex}", file=sys.stderr)
+    return 1
+
+
+def _run_link(args, info: dict, screen: tuple[int, int],
+              kbd: str, mouse: str) -> int:
+    if args.wifi_only:
+        use_bt, use_wifi = False, True
+        if args.role == "connect" and not getattr(args, "wifi", ""):
+            print("btkvm: --wifi-only needs --wifi HOST[:PORT]", file=sys.stderr)
+            return 2
+    else:
+        use_bt = True
+        use_wifi = bool(getattr(args, "wifi", "")) or bool(
+            getattr(args, "wifi_listen", ""))
+    wifi_host = getattr(args, "wifi", "") or getattr(args, "wifi_listen", "")
+    try:
+        wifi_host, wifi_port = _parse_wifi_host(wifi_host)
+    except ValueError as ex:
+        print(f"btkvm: bad Wi-Fi address: {ex}", file=sys.stderr)
+        return 2
+    link_cfg = LinkConfig(
+        role=args.role,
+        bt_mac=getattr(args, "peer", "") or "",
+        bt_channel=args.channel,
+        use_bt=use_bt,
+        use_wifi=use_wifi,
+        wifi_host=wifi_host,
+        wifi_port=wifi_port,
+    )
+    if args.role == "connect" and use_wifi and not wifi_host:
+        print("btkvm: --wifi needs HOST[:PORT]", file=sys.stderr)
+        return 2
+    if args.role == "connect" and use_bt and not args.peer:
+        print("btkvm: peer Bluetooth MAC is required (or use --wifi-only)",
+              file=sys.stderr)
+        return 2
+
+    cancel = threading.Event()
+    manager = LinkManager(
+        link_cfg, info, cancel,
+        on_log=lambda msg: None if args.quiet else print(
+            f"btkvm: {msg}", flush=True),
+    )
+    try:
+        if args.role == "serve":
+            print("btkvm: waiting for peer ... (Ctrl+C to quit)", flush=True)
+        else:
+            print(f"btkvm: connecting to {args.peer or wifi_host} ...", flush=True)
+        trans, peer, labels = manager.open()
+    except KeyboardInterrupt:
+        cancel.set()
+        manager.close()
+        return 130
+    except Exception as ex:
+        manager.close()
+        return _print_link_error(ex)
+    try:
+        if not args.quiet:
+            print(f"btkvm: connected to {peer.get('name', 'peer')} "
+                  f"({peer['w']}x{peer['h']}) via {' + '.join(labels)}",
+                  flush=True)
+
+        from .input_linux import InputSetupError, LocalInput, VirtualInput
+        from .node import Node
+        try:
+            virtual = VirtualInput()
+        except Exception as ex:
+            print(f"btkvm: cannot create uinput device: {ex}\n"
+                  "       /dev/uinput must be writable by this user (see README)",
+                  file=sys.stderr)
+            trans.close()
+            return 1
+        try:
+            local = LocalInput(kbd, mouse)
+        except InputSetupError as ex:
+            print(f"btkvm: {ex}", file=sys.stderr)
+            virtual.close()
+            trans.close()
+            return 1
+        node = Node(
+            trans, info, peer, virtual, local, edge=args.edge,
+            edge_delay_ms=args.edge_delay_ms, edge_push=args.edge_push,
+            quiet=args.quiet,
+        )
+        try:
+            node.run()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            node.close()
+        return 0
+    finally:
+        manager.close()
+
+
 def cmd_serve(args) -> int:
     screen, kbd, mouse = _prepare(args)
     info = _info(screen, args.edge)
-    try:
-        if args.tcp:
+    if args.tcp:
+        if args.wifi_only or getattr(args, "wifi_listen", None):
+            print("btkvm: --tcp is single-path; do not combine it with "
+                  "--wifi-listen or --wifi-only", file=sys.stderr)
+            return 2
+        try:
             host, port = _split_hostport(args.tcp)
             srv = transport.listen_tcp(host, port)
             where = f"TCP {host}:{port}"
-        else:
-            srv = transport.listen_rfcomm(args.channel)
-            where = f"RFCOMM channel {args.channel}"
-    except Exception as ex:
-        print(f"btkvm: cannot listen: {ex}", file=sys.stderr)
-        return 1
-
-    print(f"btkvm: waiting for peer on {where} ... (Ctrl+C to quit)", flush=True)
-    try:
-        conn, _addr = srv.accept()
-    except KeyboardInterrupt:
+        except Exception as ex:
+            print(f"btkvm: cannot listen: {ex}", file=sys.stderr)
+            return 1
+        print(f"btkvm: waiting for peer on {where} ... (Ctrl+C to quit)", flush=True)
+        try:
+            conn, _addr = srv.accept()
+        except KeyboardInterrupt:
+            srv.close()
+            return 130
         srv.close()
-        return 130
-    srv.close()
-    return _run_node(conn, info, is_server=True, args=args, kbd=kbd, mouse=mouse)
+        return _run_node(conn, info, is_server=True, args=args, kbd=kbd, mouse=mouse)
+    args.role = "serve"
+    return _run_link(args, info, screen, kbd, mouse)
 
 
 def cmd_connect(args) -> int:
     screen, kbd, mouse = _prepare(args)
     info = _info(screen, args.edge)
-    try:
-        if args.tcp:
+    if args.tcp:
+        if args.wifi_only or getattr(args, "wifi", None):
+            print("btkvm: --tcp is single-path; do not combine it with "
+                  "--wifi or --wifi-only", file=sys.stderr)
+            return 2
+        try:
             host, port = _split_hostport(args.tcp)
             sock = transport.connect_tcp(host, port)
-        else:
-            if not args.peer:
-                print("btkvm: peer Bluetooth MAC is required (or use --tcp)",
-                      file=sys.stderr)
-                return 2
-            sock = transport.connect_rfcomm(args.peer, args.channel)
-    except OSError as ex:
-        hint = ""
-        if args.peer:
-            hint = (f"\n       Start `python3 -m btkvm serve` on the other machine first, "
-                    f"make sure bluetoothctl info {args.peer} shows Paired, Trusted and "
-                    f"Connected: yes, and use the same --channel on both sides.")
-        print(f"btkvm: connect failed: {ex}{hint}", file=sys.stderr)
-        return 1
-    return _run_node(sock, info, is_server=False, args=args, kbd=kbd, mouse=mouse)
+        except OSError as ex:
+            print(f"btkvm: connect failed: {ex}", file=sys.stderr)
+            return 1
+        return _run_node(sock, info, is_server=False, args=args, kbd=kbd, mouse=mouse)
+    args.role = "connect"
+    return _run_link(args, info, screen, kbd, mouse)
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -34,9 +34,11 @@ def _recv_frame(t: Transport, timeout: float, cancel=None):
             return frame
 
 
-def handshake(t: Transport, info: dict, is_server: bool, cancel=None) -> dict:
+def handshake(t: Transport, info: dict, is_server: bool, cancel=None,
+              timeout: float | None = None) -> dict:
+    wait = HANDSHAKE_TIMEOUT if timeout is None else timeout
     if is_server:
-        f = _recv_frame(t, HANDSHAKE_TIMEOUT, cancel)
+        f = _recv_frame(t, wait, cancel)
         if f is None or f[0] != proto.HELLO:
             raise proto.ProtocolError("peer did not send HELLO")
         peer = proto.unpack_info(f[1])
@@ -47,7 +49,7 @@ def handshake(t: Transport, info: dict, is_server: bool, cancel=None) -> dict:
         if cancel is not None and cancel.is_set():
             raise ConnectionAbortedError("handshake cancelled")
         t.send_frame(proto.hello(info))
-        f = _recv_frame(t, HANDSHAKE_TIMEOUT, cancel)
+        f = _recv_frame(t, wait, cancel)
         if f is None or f[0] != proto.WELCOME:
             raise proto.ProtocolError("peer did not send WELCOME")
         peer = proto.unpack_info(f[1])

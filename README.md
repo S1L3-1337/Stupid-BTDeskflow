@@ -1,23 +1,33 @@
-# btkvm — Deskflow-style keyboard/mouse sharing over Bluetooth
+# btkvm — Deskflow-style keyboard/mouse sharing over Bluetooth + Wi-Fi
 
 [![tests](https://github.com/S1L3-1337/Stupid-BTDeskflow/actions/workflows/tests.yml/badge.svg)](https://github.com/S1L3-1337/Stupid-BTDeskflow/actions/workflows/tests.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 Share one physical keyboard and mouse between two Linux machines by sending
-input events over a Bluetooth RFCOMM link instead of Wi-Fi. The pointer can
-cross a configured screen edge, or control can be handed over with a hotkey.
+input events over a Bluetooth RFCOMM link, optionally reinforced by a Wi-Fi TCP
+link. The pointer can cross a configured screen edge, or control can be handed
+over with a hotkey.
 
 Ships with a **modern Qt desktop GUI** (PySide6) as well as a CLI. No app-level
-video streaming, no network configuration, no third-party daemon: just evdev
-capture on one machine and uinput injection on the other.
+video streaming, no third-party daemon, and no network setup required for
+Bluetooth-only use: just evdev capture on one machine and uinput injection on
+the other.
 
 - **Works on Wayland and X11** (uses raw evdev key codes; no layout translation).
-- **Transport**: Bluetooth RFCOMM (Classic), default channel **12**.
-- **No app-layer encryption** — relies on the Bluetooth link's own encryption.
-- **Symmetric**: either machine can be the RFCOMM server (`serve`).
-- **Auto-reconnect**: the GUI keeps retrying if the Bluetooth link drops.
-- **No machine-specific configuration** — everything is auto-detected or
-  selected in the GUI/CLI.
+- **Redundant transport**: Bluetooth RFCOMM (default channel **12**) and Wi-Fi
+  TCP (default port **24801**) can run simultaneously. Every input frame is
+  sent over both carriers with a sequence number; the first copy wins and
+  duplicate or stale copies are dropped. If one carrier drops, the session
+  continues on the other; if all carriers drop, the GUI automatically
+  reconnects them.
+- **Link modes**: Bluetooth only, Bluetooth + Wi-Fi, or Wi-Fi only.
+- **No app-layer encryption** — Bluetooth relies on BlueZ pairing and the
+  Bluetooth link's own encryption. The Wi-Fi TCP port is unauthenticated and
+  should only be enabled on a trusted LAN or a firewalled network.
+- **Symmetric**: either machine can be the server (`serve` / **Wait for peer**).
+- **Auto-reconnect**: the GUI keeps retrying if the link drops.
+- **No machine-specific configuration files** — input devices are
+  auto-detected, and addresses/ports are selected in the GUI/CLI.
 
 > **Adapter note**: RFCOMM has been tested with a generic CSR clone USB dongle
 > (`0a12:0001`). Some clones are unstable (USB reset loops, no PAN/BNEP
@@ -29,9 +39,18 @@ capture on one machine and uinput injection on the other.
 
 - Linux with BlueZ (`bluetoothd`), `python3`, `python3-evdev`
 - `python3-pyside6` (or PySide6 installed via pip) for the GUI
-- Pair and **trust** both machines over Bluetooth
+- Pair and **trust** both machines over Bluetooth (not needed for Wi-Fi only)
 - Read access to `/dev/input/event*` and write access to `/dev/uinput` (udev
   rule below, or root for both commands)
+- For **Bluetooth + Wi-Fi** or **Wi-Fi only**: both machines on a trusted
+  network (or otherwise reachable), with TCP port **24801** (or your chosen
+  port) allowed through the server/network firewall. No extra packages are
+  needed for Wi-Fi. On Fedora with firewalld, for example:
+
+  ```bash
+  sudo firewall-cmd --add-port=24801/tcp --permanent
+  sudo firewall-cmd --reload
+  ```
 - Optional: `bluez-tools` and `iproute2` only for the separate PAN trial script
 
 Fedora install example:
@@ -112,10 +131,37 @@ doesn't appear immediately, run `kbuildsycoca6` or log out and back in.
    no extra click needed.
 6. Expand **Advanced settings** to override the detected keyboard/mouse, the
    RFCOMM channel (default 12; use another free channel if a channel is busy),
-   this screen's resolution, or **Edge resistance** (how deliberate an edge
-   crossing has to be — see below).
-7. Role, placement, peer, device picks, edge resistance, channel and window
-   geometry are saved with `QSettings` for next time.
+   this screen's resolution, **Edge resistance** (how deliberate an edge
+   crossing has to be — see below), or the Wi-Fi link settings described
+   below.
+7. Role, placement, peer, device picks, edge resistance, channel, **Link
+   mode**, **Wi-Fi peer**, **Wi-Fi port** and window geometry are saved with
+   `QSettings` for next time.
+
+### Bluetooth + Wi-Fi (Advanced settings)
+
+Under **Advanced settings → Link mode**, choose:
+
+- **Bluetooth only** — the default; uses RFCOMM only.
+- **Bluetooth + Wi-Fi** — sends every input frame over both carriers at once
+  for redundancy.
+- **Wi-Fi only** — skips Bluetooth and uses TCP only.
+
+For **Bluetooth + Wi-Fi** or **Wi-Fi only**:
+
+- On the **Wait for peer** (server) side, leave **Wi-Fi peer** blank to listen
+  on all interfaces, or enter a specific local bind address. This side also
+  listens for Bluetooth when the mode includes it.
+- On the **Connect to peer** (client) side, enter the server's Wi-Fi IP or
+  hostname in **Wi-Fi peer** (for example `192.168.1.50`). You can also append
+  `:PORT` there to override the port.
+- Keep **Wi-Fi port** at the default **24801** (or another free port), and use
+  the **same Link mode and Wi-Fi port on both sides**.
+- Allow inbound TCP **24801** (or your chosen port) through the server's
+  firewall, and make sure both machines can reach each other on the LAN.
+
+The client still needs the server's paired Bluetooth address when Bluetooth is
+part of the mode. With **Wi-Fi only**, no Bluetooth pairing is needed.
 
 While the other machine has control, both machines grab their local keyboard
 and mouse so only one computer is driven. Because local input is grabbed, the
@@ -127,15 +173,18 @@ The Bluetooth card shows Paired / Trusted / Connected state and offers a
 **Reconnect Bluetooth** button. Peer scanning and Bluetooth status checks run
 in the background so an unresponsive adapter doesn't freeze the window.
 
-If the Bluetooth link drops mid-session, the GUI automatically reconnects:
-the status switches to **Reconnecting…**, the client retries with a short
-backoff (up to 5 s), and the server keeps waiting for the peer. Both sides
-recreate their virtual input devices and resume the session when the link is
-back. Keep both apps open; **Stop sharing** cancels reconnecting and returns to
-the setup page. Reconnect attempts are written to the session log.
+If one carrier drops mid-session while the other is still up, the session
+continues over the remaining carrier; the session log reports the lost path.
+If all carriers drop, the GUI automatically reconnects them: the status
+switches to **Reconnecting…**, the client retries with a short backoff (up to
+5 s), and the server keeps waiting for the peer. Both sides recreate their
+virtual input devices and resume the session when the link is back. Keep both
+apps open; **Stop sharing** cancels reconnecting and returns to the setup page.
+Reconnect attempts are written to the session log. The **Link** pill shows the
+active carriers (for example `Bluetooth + Wi-Fi`).
 
-Closing the window or pressing **Stop sharing** closes the RFCOMM session and
-removes the virtual input devices from the other machine.
+Closing the window or pressing **Stop sharing** closes the link and removes the
+virtual input devices from the other machine.
 
 For documentation/CI you can render the window without a display:
 
@@ -200,6 +249,35 @@ python3 -m btkvm connect <SERVER_BT_MAC>
 
 Both print their screen size and the peer's. Until you hand over control, the
 local machine keeps working normally and the link stays idle.
+
+### Bluetooth + Wi-Fi redundant transport
+
+Add Wi-Fi alongside Bluetooth with `serve --wifi-listen [HOST:]PORT` on the
+waiting side and `connect --wifi HOST[:PORT]` on the client. The default Wi-Fi
+port is **24801**; use the same mode and port on both machines and allow TCP
+24801 (or the chosen port) through the server's firewall.
+
+```bash
+# Machine A (server): Bluetooth RFCOMM channel 12 + Wi-Fi on all interfaces
+python3 -m btkvm serve --wifi-listen 24801
+
+# Machine B (client): Bluetooth to A's MAC + Wi-Fi to A's IP/host
+python3 -m btkvm connect <SERVER_BT_MAC> --wifi <SERVER_WIFI_IP>
+
+# Custom Wi-Fi bind address and port (e.g. 192.168.1.50)
+python3 -m btkvm serve --wifi-listen 192.168.1.50:25000
+python3 -m btkvm connect <SERVER_BT_MAC> --wifi 192.168.1.50:25000
+
+# Wi-Fi only (no Bluetooth): server listens on 24801 on all interfaces by default
+python3 -m btkvm serve --wifi-only
+python3 -m btkvm connect --wifi-only --wifi <SERVER_WIFI_IP>
+```
+
+`--wifi-only` disables Bluetooth RFCOMM. A Wi-Fi-only `connect` requires
+`--wifi HOST[:PORT]`; a Bluetooth-only `serve` needs no Wi-Fi flags. If one
+carrier cannot connect, the session still starts on the other once it is
+available; when both connect, every input frame is sent over both with
+sequence numbers, the first copy wins, and duplicate/stale copies are dropped.
 
 ### Handing control over
 
@@ -268,7 +346,10 @@ the virtual devices disappear when either side exits.
 --keyboard PATH                 physical keyboard evdev path
 --mouse PATH                    physical mouse/pointer evdev path
 --channel N                     RFCOMM channel (default: 12; try another free channel if busy)
---tcp HOST:PORT                 use TCP instead of RFCOMM (testing only)
+--wifi-listen [HOST:]PORT       serve: also listen for Wi-Fi TCP (default port 24801, all interfaces)
+--wifi HOST[:PORT]              connect: also connect over Wi-Fi TCP (default port 24801)
+--wifi-only                     use Wi-Fi only, no Bluetooth RFCOMM (connect still needs --wifi)
+--tcp HOST:PORT                 single-path TCP instead of the Bluetooth/Wi-Fi link (loopback testing only)
 -q / --quiet                    only print state changes
 ```
 
@@ -295,7 +376,22 @@ In the GUI, the equivalent setup is **Left** on the left-hand machine and
 
 ---
 
+## Security
+
+There is still **no app-layer encryption or authentication**. Bluetooth traffic
+relies on BlueZ pairing/trust and the Bluetooth link's own encryption. The
+Wi-Fi TCP carrier is plain, unauthenticated TCP: only enable **Bluetooth +
+Wi-Fi** or **Wi-Fi only** on a trusted LAN or a firewalled network, and restrict
+the port (default **24801**) to the peer machine where possible. Do not expose
+the Wi-Fi port to untrusted networks. The `--tcp` testing option is likewise
+unauthenticated and intended for loopback/trusted testing only.
+
+---
+
 ## Testing without Bluetooth (TCP)
+
+`--tcp` remains the single-path loopback test option (separate from the
+redundant `--wifi` / `--wifi-only` link):
 
 ```bash
 # terminal 1
@@ -305,7 +401,8 @@ python3 -m btkvm serve --tcp 127.0.0.1:24801 --screen 1920x1080
 python3 -m btkvm connect --tcp 127.0.0.1:24801 --screen 1360x768
 ```
 
-Unit tests:
+Unit tests (including redundant-transport tests in `tests/test_transport.py`
+and multi-carrier link tests in `tests/test_link.py`):
 
 ```bash
 python3 -m unittest discover -s tests -v
@@ -350,7 +447,9 @@ it does not depend on Wi-Fi airtime, roaming, or router load, and tends to be
 more consistent when Wi-Fi is congested. Mouse pointer smoothness over RFCOMM
 is limited mostly by the 4 ms flush interval and headset/audio contention on
 the same radio, not by throughput. Typical RFCOMM round-trip times shown by
-the GUI are around 10–20 ms.
+the GUI are around 10–20 ms. With **Bluetooth + Wi-Fi** enabled, the first
+arriving copy of each frame is used, so latency tracks the faster healthy
+carrier while the other provides redundancy.
 
 ---
 
@@ -385,6 +484,34 @@ Start `Wait for peer` (or `btkvm serve`) on the other machine *first*, use the
 same channel on both sides, and check `bluetoothctl info <PEER_BT_MAC>` shows
 `Paired`, `Trusted` and `Connected: yes`. Waiting for the RFCOMM page to time
 out and retrying once usually recovers from a transient adapter error.
+
+**Wi-Fi carrier cannot connect / `Could not reach the other computer` / timeout**
+Start **Wait for peer** (`serve`) on the other machine first. Use the same
+**Link mode** and **Wi-Fi port** on both sides. On the client, **Wi-Fi peer** /
+`--wifi` must be the server's Wi-Fi IP or hostname (for example
+`192.168.1.50`), not `127.0.0.1` unless both apps run on the same machine. On
+the server, leave **Wi-Fi peer** blank (or pass just a port to
+`--wifi-listen`, e.g. `--wifi-listen 24801`, or bind to `0.0.0.0`) to listen
+on all interfaces. Allow inbound TCP 24801 (or your chosen
+port) on the server firewall and check that the LAN/router does not block
+client-to-server traffic.
+
+**Only one carrier is working (link shows Bluetooth or Wi-Fi alone)**
+The session is designed to continue on whichever carrier is healthy, so check
+the session log for the lost/failed path. Verify both sides use the same mode
+and Wi-Fi port, the server is listening on the expected address/port, TCP 24801
+is allowed by the firewall, and Bluetooth shows paired/trusted/connected. A
+carrier that failed to connect can be restored by reconnecting; the GUI retries
+the whole configured link if all carriers drop. Fix the failing side's
+host/port/firewall or Bluetooth pairing — the working path alone explains why
+the session still runs.
+
+**Wi-Fi port busy (`Address already in use`) or cannot bind**
+Another btkvm instance (or another service) is already using TCP 24801. Stop
+the stale instance, or pick a different free port in **Advanced settings →
+Wi-Fi port** / `--wifi-listen` on the server and pass the same port on the
+client (`--wifi HOST:PORT`). Ports below 1024 need root/CAP_NET_BIND_SERVICE;
+prefer 24801 or another high port.
 
 **GUI is connected but no keyboard/mouse arrives on the remote machine**
 Open **Advanced settings** and choose the correct physical keyboard and mouse
@@ -502,7 +629,8 @@ GUI's **Stop sharing** button).
 ```
 btkvm/
   proto.py        length-prefixed frame protocol (HELLO, ACQUIRE, KEY, ...)
-  transport.py    RFCOMM and TCP framing transports (incl. cancellable RFCOMM connect)
+  transport.py    RFCOMM and TCP framing transports + redundant multi-path transport
+  link.py         opens Bluetooth and/or Wi-Fi carriers and combines them into one link
   edge.py         EdgeTracker / RemoteCursor edge handover math
   node.py         symmetric node state machine, hotkey, pointer coalescing
   session.py      shared handshake / info helpers used by CLI and GUI
@@ -521,5 +649,5 @@ scripts/
   install-gui.sh  per-user launcher, icon and .desktop entry
   pan-test.sh     optional Bluetooth PAN trial script for Deskflow
 tests/
-  test_proto.py, test_edge.py, test_input.py, test_node.py, test_session.py
+  test_proto.py, test_transport.py, test_link.py, test_edge.py, test_input.py, test_node.py, test_session.py
 ```

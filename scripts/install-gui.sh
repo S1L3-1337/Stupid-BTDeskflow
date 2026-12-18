@@ -19,7 +19,7 @@ cat >"$apps/btkvm.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=btkvm
-Comment=Share a keyboard and mouse between Linux machines over Bluetooth
+Comment=Share a keyboard and mouse between Linux machines over Bluetooth and Wi-Fi
 Exec="$root/scripts/btkvm-gui"
 Icon=btkvm
 Terminal=false

@@ -7,7 +7,6 @@ from __future__ import annotations
 import errno
 import math
 import re
-import socket
 import subprocess
 import sys
 import threading
@@ -31,12 +30,14 @@ from PySide6.QtWidgets import (
 from . import proto, transport
 from .edge import DEFAULT_EDGE_DELAY_MS, DEFAULT_EDGE_PUSH, EDGE_PRESETS
 from .input_linux import InputSetupError, LocalInput, VirtualInput, list_devices
+from .link import (DEFAULT_WIFI_PORT, LinkConfig, LinkError, LinkManager,
+                   parse_wifi_address)
 from .node import Node
 from .screen import detect_screen, parse_size
-from .session import handshake, make_info
+from .session import make_info
 
 APP_NAME = "btkvm"
-APP_TAGLINE = "Keyboard & mouse sharing over Bluetooth"
+APP_TAGLINE = "Keyboard & mouse sharing over Bluetooth + Wi-Fi"
 
 # --------------------------------------------------------------------------- #
 # Palette / stylesheet
@@ -537,6 +538,9 @@ class SessionConfig:
     mouse: str | None
     edge_delay_ms: int = DEFAULT_EDGE_DELAY_MS
     edge_push: int = DEFAULT_EDGE_PUSH
+    transport_mode: str = "bt"     # "both" | "bt" | "wifi"
+    wifi_host: str = ""
+    wifi_port: int = DEFAULT_WIFI_PORT
 
 
 class Bridge(QObject):
@@ -545,6 +549,7 @@ class Bridge(QObject):
     state = Signal(str)               # idle | sending | receiving
     rtt = Signal(int)
     connected = Signal(str, int, int)
+    paths = Signal(list)
     failed = Signal(str)
     finished = Signal()
 
@@ -558,8 +563,7 @@ class SessionRunner:
         self.bridge = bridge
         self.cfg = cfg
         self.cancel = threading.Event()
-        self.srv = None
-        self.sock = None
+        self.link: LinkManager | None = None
         self.transport = None
         self.node: Node | None = None
         self._ever_connected = False
@@ -573,16 +577,16 @@ class SessionRunner:
 
     def stop(self) -> None:
         self.cancel.set()
-        for obj in (self.srv, self.sock):
-            try:
-                if obj is not None:
-                    obj.close()
-            except OSError:
-                pass
+        if self.link is not None:
+            self.link.close()
         if self.node is not None:
             self.node.stop.set()
-        if self.transport is not None:
-            self.transport.close()
+        trans = self.transport
+        if trans is not None:
+            try:
+                trans.close()
+            except Exception:
+                pass
 
     def _cleanup_attempt(self, local, virtual) -> None:
         node = self.node
@@ -605,12 +609,6 @@ class SessionRunner:
             except Exception:
                 pass
             self.transport = None
-        if self.sock is not None:
-            try:
-                self.sock.close()
-            except OSError:
-                pass
-            self.sock = None
 
     def _reconnect_detail(self) -> str:
         if self.cfg.role == "serve":
@@ -636,60 +634,53 @@ class SessionRunner:
         error = ""
         try:
             info = make_info(self.cfg.screen, self.cfg.edge)
+            link_cfg = LinkConfig(
+                role=self.cfg.role,
+                bt_mac=self.cfg.peer,
+                bt_channel=self.cfg.channel,
+                use_bt=self.cfg.transport_mode in ("both", "bt"),
+                use_wifi=self.cfg.transport_mode in ("both", "wifi"),
+                wifi_host=self.cfg.wifi_host,
+                wifi_port=self.cfg.wifi_port,
+            )
+            self.link = LinkManager(
+                link_cfg, info, self.cancel,
+                on_log=self.bridge.log.emit,
+                on_paths=self.bridge.paths.emit,
+            )
             while not self.cancel.is_set():
                 local = None
                 virtual = None
                 retry = False
                 try:
-                    if self.cfg.role == "serve":
-                        if self.srv is None:
-                            self.srv = transport.listen_rfcomm(self.cfg.channel)
-                            self.srv.settimeout(0.4)
-                        if not self._ever_connected:
+                    if not self._ever_connected:
+                        if self.cfg.role == "serve":
                             self.bridge.phase.emit("waiting", "")
-                            self.bridge.log.emit(
-                                f"Waiting for a peer on RFCOMM channel {self.cfg.channel}…")
+                            self.bridge.log.emit("Waiting for the other computer…")
                         else:
-                            self.bridge.phase.emit("reconnecting",
-                                                   self._reconnect_detail())
-                        while not self.cancel.is_set():
-                            try:
-                                self.sock, _addr = self.srv.accept()
-                                break
-                            except socket.timeout:
-                                continue
-                            except OSError:
-                                if self.cancel.is_set():
-                                    break
-                                raise
-                        if self.cancel.is_set():
-                            break
-                    else:
-                        if not self._ever_connected:
                             self.bridge.phase.emit("connecting", "")
                             self.bridge.log.emit(
-                                f"Connecting to {self.cfg.peer} on channel {self.cfg.channel}…")
-                        else:
-                            self.bridge.phase.emit("reconnecting",
-                                                   self._reconnect_detail())
-                        self.sock = transport.connect_rfcomm(
-                            self.cfg.peer, self.cfg.channel, cancel=self.cancel)
+                                f"Connecting to {self.cfg.peer or 'the peer'}…")
+                    else:
+                        self.bridge.phase.emit("reconnecting",
+                                               self._reconnect_detail())
                     if self.cancel.is_set():
                         break
 
-                    self.transport = transport.Transport(self.sock)
-                    peer = handshake(self.transport, info,
-                                     self.cfg.role == "serve",
-                                     cancel=self.cancel)
+                    self.transport, peer, labels = self.link.open()
                     if self.cancel.is_set():
                         break
                     name = str(peer.get("name", "peer"))
+                    via = " + ".join(labels)
                     if self._ever_connected:
                         self.bridge.log.emit(
-                            f"Reconnected to {name} ({peer['w']}×{peer['h']}).")
+                            f"Reconnected to {name} ({peer['w']}×{peer['h']}) "
+                            f"via {via}.")
                     else:
                         self.bridge.log.emit(
-                            f"Connected to {name} ({peer['w']}×{peer['h']}).")
+                            f"Connected to {name} ({peer['w']}×{peer['h']}) "
+                            f"via {via}.")
+                    self.bridge.paths.emit(labels)
 
                     # Resolve Auto-detect (None) paths and open hardware before
                     # creating virtual devices so a failure does not leave
@@ -730,7 +721,7 @@ class SessionRunner:
                             f"session error: {type(ex).__name__}: {ex}")
                         error = self._friendly(ex)
                     break
-                except (OSError, transport.TransportClosed,
+                except (LinkError, OSError, transport.TransportClosed,
                         proto.ProtocolError) as ex:
                     if self.cancel.is_set():
                         break
@@ -762,12 +753,9 @@ class SessionRunner:
                 error = self._friendly(ex)
         finally:
             self._cleanup_attempt(None, None)
-            if self.srv is not None:
-                try:
-                    self.srv.close()
-                except OSError:
-                    pass
-                self.srv = None
+            if self.link is not None:
+                self.link.close()
+                self.link = None
             if error:
                 self.bridge.failed.emit(error)
             self.bridge.finished.emit()
@@ -781,23 +769,25 @@ class SessionRunner:
         if isinstance(ex, transport.TransportClosed):
             return ("The other computer closed the connection before the "
                     "session started. Try again.")
+        if isinstance(ex, LinkError):
+            return str(ex)
         if isinstance(ex, proto.ProtocolError):
-            return f"Bluetooth handshake failed: {ex}"
+            return f"Link handshake failed: {ex}"
         if isinstance(ex, TimeoutError):
-            return (f"Timed out connecting to {self.cfg.peer or 'the peer'} on "
-                    f"RFCOMM channel {self.cfg.channel}. Make sure the other "
-                    "computer is running Wait for peer, then try again.")
+            return ("Timed out connecting to the other computer. Make sure it "
+                    "is running Wait for peer, the Bluetooth/Wi-Fi settings "
+                    "match, and both addresses are reachable.")
         if isinstance(ex, OSError):
             if ex.errno in (errno.EADDRINUSE, errno.EBUSY):
-                return ("That RFCOMM channel is already in use. Pick a different "
-                        "channel in Advanced settings on both machines (e.g. 14).")
+                return ("A Bluetooth RFCOMM or Wi-Fi port is already in use. "
+                        "Pick a different channel/port in Advanced settings on "
+                        "both machines.")
             if ex.errno in (errno.ECONNREFUSED, errno.ECONNABORTED,
                             errno.ETIMEDOUT, errno.EHOSTUNREACH,
                             errno.ENETUNREACH, errno.EHOSTDOWN):
-                return (f"Could not connect on RFCOMM channel {self.cfg.channel}. "
-                        "Start Wait for peer on the other computer first, make "
-                        "sure both machines are paired, trusted and connected, "
-                        "and use the same channel.")
+                return ("Could not reach the other computer. Start Wait for peer "
+                        "first, check that Bluetooth is paired/trusted/connected "
+                        "and that the Wi-Fi address/port and firewall allow TCP.")
         return str(ex)
 
 
@@ -878,6 +868,7 @@ class MainWindow(QMainWindow):
         self.bridge.state.connect(self._on_state)
         self.bridge.rtt.connect(self._on_rtt)
         self.bridge.connected.connect(self._on_connected)
+        self.bridge.paths.connect(self._on_paths)
         self.bridge.failed.connect(self._on_failed)
         self.bridge.finished.connect(self._on_finished)
         self.bt_info.connect(self._apply_bt_status)
@@ -896,6 +887,9 @@ class MainWindow(QMainWindow):
         self._bt_checking = False
         self._peers_seq = 0
         self._peer_target = ""
+        self._wifi_connect_host = ""
+        self._wifi_bind_host = ""
+        self._last_role: str | None = None
 
         self._build_ui()
         self._restore_settings()
@@ -993,7 +987,8 @@ class MainWindow(QMainWindow):
 
         title = QLabel("Share this keyboard & mouse")
         title.setObjectName("H1")
-        sub = QLabel("One keyboard and mouse, two computers — no Wi-Fi required.")
+        sub = QLabel("One keyboard and mouse, two computers — over Bluetooth, "
+                     "Wi-Fi, or both at once.")
         sub.setObjectName("Sub")
         lay.addWidget(title)
         lay.addWidget(sub)
@@ -1055,12 +1050,27 @@ class MainWindow(QMainWindow):
         self.mouse_combo = QComboBox()
         self.channel_combo = QComboBox()
         self.edge_combo = QComboBox()
+        self.transport_combo = QComboBox()
+        for value, text in (("bt", "Bluetooth only"),
+                            ("both", "Bluetooth + Wi-Fi"),
+                            ("wifi", "Wi-Fi only")):
+            self.transport_combo.addItem(text, value)
+        self.wifi_edit = QLineEdit()
+        self.wifi_edit.setPlaceholderText(
+            "Client: peer IP/host — server: blank = all interfaces")
+        self.wifi_edit.setMinimumWidth(160)
+        self.wifi_edit.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.wifi_port_edit = QLineEdit()
+        self.wifi_port_edit.setPlaceholderText("24801")
+        self.wifi_port_edit.setMinimumWidth(72)
+        self.wifi_port_edit.setMaximumWidth(110)
         for combo in (self.kbd_combo, self.mouse_combo):
             combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
             combo.setMinimumContentsLength(8)
             combo.setMinimumWidth(96)
             combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.channel_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.transport_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         for ch in range(1, 31):
             self.channel_combo.addItem(f"Channel {ch}", ch)
         self.screen_edit = QLineEdit()
@@ -1090,12 +1100,26 @@ class MainWindow(QMainWindow):
         refresh_dev.setCursor(Qt.PointingHandCursor)
         refresh_dev.clicked.connect(self._refresh_devices)
         adv.addWidget(refresh_dev, 2, 2, 1, 2)
+        adv.addWidget(QLabel("Link mode"), 3, 0)
+        adv.addWidget(self.transport_combo, 3, 1)
+        adv.addWidget(QLabel("Wi-Fi port"), 3, 2)
+        adv.addWidget(self.wifi_port_edit, 3, 3)
+        adv.addWidget(QLabel("Wi-Fi peer"), 4, 0)
+        adv.addWidget(self.wifi_edit, 4, 1, 1, 3)
         edge_note = QLabel("Edge switching waits for a deliberate push and a "
                            "brief hold. Choose Firm push if you often work near "
                            "screen borders; Instant restores immediate switching.")
         edge_note.setObjectName("Faint")
         edge_note.setWordWrap(True)
-        adv.addWidget(edge_note, 3, 0, 1, 4)
+        adv.addWidget(edge_note, 5, 0, 1, 4)
+        link_note = QLabel(
+            "Bluetooth + Wi-Fi sends every input event over both links at once. "
+            "The first copy wins, so a busy Wi-Fi network or a Bluetooth "
+            "headset can no longer stall the other path. On the waiting "
+            "computer, leave Wi-Fi peer blank to listen on all interfaces.")
+        link_note.setObjectName("Faint")
+        link_note.setWordWrap(True)
+        adv.addWidget(link_note, 6, 0, 1, 4)
         self.advanced.setVisible(False)
         lay.addWidget(self.advanced)
 
@@ -1144,8 +1168,10 @@ class MainWindow(QMainWindow):
         chips.setSpacing(8)
         self.latency_pill = Pill("RTT —", FAINT)
         self.peer_pill = Pill("Peer", FAINT)
+        self.path_pill = Pill("Link —", FAINT)
         chips.addWidget(self.latency_pill)
         chips.addWidget(self.peer_pill)
+        chips.addWidget(self.path_pill)
         chips.addStretch(1)
         lay.addLayout(chips)
 
@@ -1254,6 +1280,7 @@ class MainWindow(QMainWindow):
             "Push firmly past the shared edge and hold briefly to switch screens.",
             "Ctrl+Alt+Q (or the handover button) hands control over or takes it back.",
             "With a screen layout set, cross back over the shared edge to return control.",
+            "Advanced settings → Link mode can add Wi-Fi as a second carrier.",
         ):
             lab = QLabel(f"<span style='color:{ACCENT}'>●</span>&nbsp;&nbsp;{text}")
             lab.setWordWrap(True)
@@ -1292,6 +1319,21 @@ class MainWindow(QMainWindow):
             preset_idx = self.edge_combo.findData("balanced")
         self.edge_combo.setCurrentIndex(max(0, preset_idx))
 
+        mode = str(self.settings.value("transport_mode", "bt"))
+        mode_idx = self.transport_combo.findData(mode)
+        if mode_idx < 0:
+            mode_idx = self.transport_combo.findData("bt")
+        self.transport_combo.setCurrentIndex(max(0, mode_idx))
+        legacy_wifi = str(self.settings.value("wifi_peer", ""))
+        self._wifi_connect_host = str(
+            self.settings.value("wifi_peer_connect", legacy_wifi))
+        self._wifi_bind_host = str(self.settings.value("wifi_bind_host", ""))
+        self.wifi_edit.setText(
+            self._wifi_connect_host if role == "connect"
+            else self._wifi_bind_host)
+        self.wifi_port_edit.setText(
+            str(self.settings.value("wifi_port", DEFAULT_WIFI_PORT)))
+
         saved_kbd = str(self.settings.value("keyboard", ""))
         saved_mouse = str(self.settings.value("mouse", ""))
         self._saved_kbd = saved_kbd
@@ -1311,6 +1353,17 @@ class MainWindow(QMainWindow):
         self.settings.setValue("channel", self.channel_combo.currentData())
         self.settings.setValue("edge_preset",
                                self.edge_combo.currentData() or "balanced")
+        current_wifi = self.wifi_edit.text().strip()
+        if self._last_role == "connect":
+            self._wifi_connect_host = current_wifi
+        elif self._last_role == "serve":
+            self._wifi_bind_host = current_wifi
+        self.settings.setValue("transport_mode",
+                               self.transport_combo.currentData() or "bt")
+        self.settings.setValue("wifi_peer", current_wifi)
+        self.settings.setValue("wifi_peer_connect", self._wifi_connect_host)
+        self.settings.setValue("wifi_bind_host", self._wifi_bind_host)
+        self.settings.setValue("wifi_port", self.wifi_port_edit.text().strip())
         self.settings.setValue("screen", self.screen_edit.text().strip())
         self.settings.setValue("peer", self.peer_combo.currentData() or "")
         self.settings.setValue("keyboard", self.kbd_combo.currentData() or "")
@@ -1321,6 +1374,38 @@ class MainWindow(QMainWindow):
         if preset is not None:
             return int(preset[1]), int(preset[2])
         return DEFAULT_EDGE_DELAY_MS, DEFAULT_EDGE_PUSH
+
+    def _wifi_settings(self, role: str, mode: str) -> tuple[str, int]:
+        if mode not in ("both", "wifi"):
+            return "", DEFAULT_WIFI_PORT
+        text = self.wifi_edit.text().strip()
+        port_text = self.wifi_port_edit.text().strip()
+        try:
+            port = int(port_text or DEFAULT_WIFI_PORT)
+        except ValueError:
+            raise ValueError("Wi-Fi port must be a number (default 24801).")
+        if not 1 <= port <= 65535:
+            raise ValueError("Wi-Fi port must be between 1 and 65535.")
+        try:
+            host, port = parse_wifi_address(text, port)
+        except ValueError as ex:
+            raise ValueError(str(ex))
+        if role == "connect" and not host:
+            if mode == "wifi":
+                raise ValueError("Enter the other computer's Wi-Fi IP/name.")
+            raise ValueError(
+                "Enter the other computer's Wi-Fi IP/name, or choose "
+                "Bluetooth only.")
+        return host, port
+
+    def _on_paths(self, labels: list) -> None:
+        names = [str(x) for x in labels if x]
+        if not names:
+            self.path_pill.set("Link —", FAINT)
+            return
+        both_requested = self.transport_combo.currentData() == "both"
+        color = AMBER if both_requested and len(names) == 1 else GREEN
+        self.path_pill.set(" + ".join(names), color)
 
     # -- peers / devices ----------------------------------------------------
     def _refresh_peers(self, select_saved: bool = True) -> None:
@@ -1484,6 +1569,17 @@ class MainWindow(QMainWindow):
         self._append_log(text)
 
     def _on_role_changed(self, role: str, save: bool = True) -> None:
+        old = self._last_role
+        if old is not None and old != role:
+            current = self.wifi_edit.text().strip()
+            if old == "connect":
+                self._wifi_connect_host = current
+            else:
+                self._wifi_bind_host = current
+            self.wifi_edit.setText(
+                self._wifi_connect_host if role == "connect"
+                else self._wifi_bind_host)
+        self._last_role = role
         if save:
             self._save_settings()
         if role == "serve":
@@ -1567,6 +1663,7 @@ class MainWindow(QMainWindow):
             self.stack.setCurrentIndex(1)
             self.handover_btn.setEnabled(False)
             self.latency_pill.set("RTT —", FAINT)
+            self.path_pill.set("Link —", FAINT)
             self.session_title.setText("Reconnecting…")
             self.session_sub.setText(
                 "The link dropped — keep both apps open; the session resumes "
@@ -1676,15 +1773,22 @@ class MainWindow(QMainWindow):
         self.handover_btn.setEnabled(False)
         self.stop_btn.setEnabled(True)
         self.latency_pill.set("RTT —", FAINT)
+        self.path_pill.set("Link —", FAINT)
         self.start_btn.setEnabled(True)
 
     # -- actions ------------------------------------------------------------
     def _start(self) -> None:
         self.error_label.setVisible(False)
         role = self.role_seg.value() or "serve"
+        mode = str(self.transport_combo.currentData() or "bt")
         mac = self._peer_mac()
-        if role == "connect" and not mac:
+        if role == "connect" and mode in ("both", "bt") and not mac:
             self._show_error("Choose a paired computer to connect to.")
+            return
+        try:
+            wifi_host, wifi_port = self._wifi_settings(role, mode)
+        except ValueError as ex:
+            self._show_error(str(ex))
             return
         screen = parse_size(self.screen_edit.text())
         if not screen:
@@ -1702,14 +1806,22 @@ class MainWindow(QMainWindow):
         self.log_view.clear()
         self._append_log("Starting session…")
         edge_delay, edge_push = self._edge_tuning()
-        self._append_log(f"Local screen {screen[0]}×{screen[1]}, edge {edge or 'hotkey only'}, channel {channel}.")
+        mode_text = {"both": "Bluetooth + Wi-Fi", "wifi": "Wi-Fi only"}.get(
+            mode, "Bluetooth only")
+        self._append_log(
+            f"Local screen {screen[0]}×{screen[1]}, edge "
+            f"{edge or 'hotkey only'}, {mode_text}, RFCOMM channel {channel}.")
+        if mode in ("both", "wifi"):
+            self._append_log(
+                f"Wi-Fi {'peer' if role == 'connect' else 'bind'}: "
+                f"{wifi_host or 'all interfaces'}:{wifi_port}.")
         if edge:
             self._append_log(
                 f"Edge resistance: {edge_push} counts, {edge_delay} ms"
                 + (" (instant)." if not edge_delay and not edge_push else "."))
         self.stack.setCurrentIndex(1)
         self.session_title.setText("Starting session")
-        self.session_sub.setText("Setting up Bluetooth and virtual input…")
+        self.session_sub.setText("Setting up links and virtual input…")
         self.session_link.set_data(self.placement_seg.value() or "off", self._peer_label(),
                                    screen, (self.peer_w, self.peer_h) if self.peer_w else None,
                                    active=False)
@@ -1720,6 +1832,9 @@ class MainWindow(QMainWindow):
             mouse=self.mouse_combo.currentData(),
             edge_delay_ms=edge_delay,
             edge_push=edge_push,
+            transport_mode=mode,
+            wifi_host=wifi_host,
+            wifi_port=wifi_port,
         )
         self.runner = SessionRunner(self.bridge, cfg)
         self.runner.start()

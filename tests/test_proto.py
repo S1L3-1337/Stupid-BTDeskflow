@@ -51,6 +51,23 @@ class TestProto(unittest.TestCase):
         with self.assertRaises(struct.error):
             proto.move(40000, 0)
 
+    def test_data_wrapper_roundtrip_and_validation(self):
+        inner = proto.key(30, 1)
+        wrapped = proto.data(7, inner)
+        frames = proto.FrameParser().feed(wrapped)
+        self.assertEqual(len(frames), 1)
+        typ, payload = frames[0]
+        self.assertEqual(typ, proto.DATA)
+        seq, unpacked = proto.unpack_data(payload)
+        self.assertEqual(seq, 7)
+        self.assertEqual(unpacked, inner)
+        with self.assertRaises(proto.ProtocolError):
+            proto.data(1, b"")
+        with self.assertRaises(proto.ProtocolError):
+            proto.data(1, b"not a frame")
+        with self.assertRaises(proto.ProtocolError):
+            proto.unpack_data(b"short")
+
 
 if __name__ == "__main__":
     unittest.main()

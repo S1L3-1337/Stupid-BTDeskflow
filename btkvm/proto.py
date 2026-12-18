@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import struct
 
-MAGIC = "btkvm/1"
+MAGIC = "btkvm/2"
 MAX_FRAME = 65536
 
 # frame types
@@ -25,12 +25,14 @@ MOVE = 7
 SCROLL = 8
 PING = 9
 PONG = 10
+DATA = 11  # redundant-link wrapper: u64 sequence + complete inner frame
 
 _LEN = struct.Struct("!I")
 _KEY = struct.Struct("!iB")  # code, value (0 release, 1 press, 2 repeat)
 _MOVE = struct.Struct("!hh")  # dx, dy
 _SCROLL = struct.Struct("!hh")  # vertical, horizontal
 _U32 = struct.Struct("!I")
+_U64 = struct.Struct("!Q")
 
 
 class ProtocolError(Exception):
@@ -85,6 +87,18 @@ def pong(token: int) -> bytes:
     return _frame(PONG, _U32.pack(token & 0xFFFFFFFF))
 
 
+def data(seq: int, frame: bytes) -> bytes:
+    """Wrap one complete framed message for the redundant-link transport."""
+    if len(frame) < _LEN.size + 1:
+        raise ProtocolError("cannot wrap an empty frame")
+    if len(frame) > MAX_FRAME - 1 - _U64.size:
+        raise ProtocolError("inner frame too large for redundant link")
+    (n,) = _LEN.unpack_from(frame, 0)
+    if n < 1 or len(frame) != _LEN.size + n:
+        raise ProtocolError("inner value is not exactly one frame")
+    return _frame(DATA, _U64.pack(seq & 0xFFFFFFFFFFFFFFFF) + frame)
+
+
 # --------------------------------------------------------------------------- #
 # payload decoders
 # --------------------------------------------------------------------------- #
@@ -102,6 +116,17 @@ def unpack_scroll(payload: bytes) -> tuple[int, int]:
 
 def unpack_u32(payload: bytes) -> int:
     return _U32.unpack(payload)[0]
+
+
+def unpack_data(payload: bytes) -> tuple[int, bytes]:
+    if len(payload) < _U64.size + _LEN.size + 1:
+        raise ProtocolError("short DATA payload")
+    seq, = _U64.unpack_from(payload, 0)
+    inner = payload[_U64.size:]
+    (n,) = _LEN.unpack_from(inner, 0)
+    if n < 1 or len(inner) != _LEN.size + n:
+        raise ProtocolError("DATA payload does not contain exactly one frame")
+    return seq, inner
 
 
 def unpack_info(payload: bytes) -> dict:
