@@ -860,16 +860,17 @@ class PreferencesDialog(QDialog):
         lay.setContentsMargins(14, 12, 14, 12)
         lay.setSpacing(9)
         self.autostart_check = QCheckBox("Start with the desktop session")
+        self.auto_start_check = QCheckBox("Start sharing automatically on launch")
         self.close_check = QCheckBox("Close window hides to tray")
         self.minimize_check = QCheckBox("Minimizing hides to tray")
         self.start_minimized_check = QCheckBox("Start minimized to tray")
-        for box in (self.autostart_check, self.close_check,
+        for box in (self.autostart_check, self.auto_start_check, self.close_check,
                     self.minimize_check, self.start_minimized_check):
             box.setCursor(Qt.PointingHandCursor)
             lay.addWidget(box)
         self.autostart_check.toggled.connect(_set_autostart)
-        for box in (self.close_check, self.minimize_check,
-                    self.start_minimized_check):
+        for box in (self.auto_start_check, self.close_check,
+                    self.minimize_check, self.start_minimized_check):
             box.toggled.connect(lambda _=False: self.changed.emit())
         note = QLabel("Autostart launches btkvm hidden to the tray so sharing "
                       "keeps working after login.")
@@ -956,6 +957,11 @@ class PreferencesDialog(QDialog):
         lay.addWidget(QLabel("Wi-Fi port"), 3, 0)
         lay.addWidget(self.wifi_port_edit, 3, 1)
         lay.addWidget(self.wifi_local_label, 4, 0, 1, 2)
+        self.copy_ip_btn = QPushButton("Copy IP")
+        self.copy_ip_btn.setCursor(Qt.PointingHandCursor)
+        self.copy_ip_btn.clicked.connect(self._copy_ip)
+        lay.addWidget(self.copy_ip_btn, 4, 2, 1, 2)
+        lay.setColumnStretch(2, 1)
         note = QLabel("Bluetooth + Wi-Fi sends every event over both carriers; "
                       "a lost carrier is reattached automatically. On the "
                       "client, a blank Wi-Fi peer is learned from Bluetooth.")
@@ -993,6 +999,14 @@ class PreferencesDialog(QDialog):
         lay.setRowStretch(3, 1)
         return page
 
+    def _copy_ip(self) -> None:
+        ip = local_lan_ip()
+        if not ip:
+            return
+        QApplication.clipboard().setText(ip)
+        self.copy_ip_btn.setText("Copied!")
+        QTimer.singleShot(1500, lambda: self.copy_ip_btn.setText("Copy IP"))
+
     def _theme_picked(self, value: str) -> None:
         self.themeChanged.emit(value)
         self.changed.emit()
@@ -1019,6 +1033,8 @@ class PreferencesDialog(QDialog):
             bool(settings.value("minimize_to_tray", True, type=bool)))
         self.start_minimized_check.setChecked(
             bool(settings.value("start_minimized", False, type=bool)))
+        self.auto_start_check.setChecked(
+            bool(settings.value("auto_start", False, type=bool)))
         theme = str(settings.value("theme", "dark"))
         self.theme_combo.set_value(theme if theme in ("dark", "light") else "dark")
 
@@ -1072,6 +1088,7 @@ class PreferencesDialog(QDialog):
         settings.setValue("close_to_tray", self.close_check.isChecked())
         settings.setValue("minimize_to_tray", self.minimize_check.isChecked())
         settings.setValue("start_minimized", self.start_minimized_check.isChecked())
+        settings.setValue("auto_start", self.auto_start_check.isChecked())
         settings.setValue("channel", self.channel_combo.currentData())
         settings.setValue("transport_mode", self.transport_combo.currentData() or "bt")
         settings.setValue("wifi_peer", current_wifi)
@@ -1455,6 +1472,7 @@ class MainWindow(QMainWindow):
         self.tray: QSystemTrayIcon | None = None
         self.focus: str | None = None   # "local" | "peer" — where input lands
         self._prev_control_state = ""
+        self._auto_start = False
 
         theme = str(QSettings("btkvm", "gui").value("theme", "dark"))
         set_theme(theme != "light")
@@ -1474,6 +1492,8 @@ class MainWindow(QMainWindow):
         self.prefs.themeChanged.connect(self._apply_theme)
 
         self._restore_settings()
+        self._auto_start = bool(
+            self.settings.value("auto_start", False, type=bool))
         self._refresh_peers(select_saved=True)
         self._update_placement_visual()
         self._update_bt_status()
@@ -1721,6 +1741,18 @@ class MainWindow(QMainWindow):
             "When control is on the other computer, use Ctrl+Alt+Q or the shared "
             "screen edge to return (local input is grabbed while sharing).")
 
+        log_actions = QHBoxLayout()
+        log_actions.setSpacing(6)
+        copy_log = QPushButton("Copy log")
+        copy_log.setCursor(Qt.PointingHandCursor)
+        copy_log.clicked.connect(self._copy_log)
+        clear_log = QPushButton("Clear")
+        clear_log.setCursor(Qt.PointingHandCursor)
+        clear_log.clicked.connect(self._clear_log)
+        log_actions.addStretch(1)
+        log_actions.addWidget(copy_log)
+        log_actions.addWidget(clear_log)
+        lay.addLayout(log_actions)
         self.log_view = QPlainTextEdit()
         self.log_view.setObjectName("Log")
         self.log_view.setReadOnly(True)
@@ -2057,6 +2089,13 @@ class MainWindow(QMainWindow):
     def _on_log(self, text: str) -> None:
         self._append_log(text)
 
+    def _copy_log(self) -> None:
+        QApplication.clipboard().setText("\n".join(self._log_lines))
+
+    def _clear_log(self) -> None:
+        self._log_lines.clear()
+        self.log_view.clear()
+
     def _on_role_changed(self, role: str, save: bool = True) -> None:
         old = self._last_role
         if old is not None and old != role:
@@ -2203,6 +2242,10 @@ class MainWindow(QMainWindow):
                 detail or "Waiting for the other computer to come back…")
             self.session_link.active = False
             self.session_link.update()
+            if self.tray is not None:
+                self.tray.showMessage(
+                    APP_NAME, "Link lost — reconnecting…",
+                    QSystemTrayIcon.Warning, 2500)
         elif phase == "active":
             self.status_dot.set_color(GREEN, pulse=True)
             self.status_title.setText("Session active")
@@ -2241,6 +2284,10 @@ class MainWindow(QMainWindow):
                 "Press Ctrl+Alt+Q to hand control over or take it back.")
         self._set_phase("active")
         self._on_state("idle")
+        if self.tray is not None:
+            self.tray.showMessage(
+                APP_NAME, f"Keyboard & mouse are on {name}.",
+                QSystemTrayIcon.Information, 2500)
 
     def _on_state(self, state: str) -> None:
         prev = self.control_state
@@ -2328,6 +2375,7 @@ class MainWindow(QMainWindow):
         self.start_btn.setEnabled(True)
 
     def _on_finished(self) -> None:
+        was_running = self.runner is not None
         self.runner = None
         self.node = None
         self.focus = None
@@ -2342,6 +2390,10 @@ class MainWindow(QMainWindow):
         self.path_pill.set("Link —", FAINT)
         self.start_btn.setEnabled(True)
         self._refresh_tray()
+        if was_running and self.tray is not None and self.phase != "error":
+            self.tray.showMessage(
+                APP_NAME, "Session stopped.",
+                QSystemTrayIcon.Information, 2000)
 
     # -- actions ------------------------------------------------------------
     def _start(self) -> None:
@@ -2582,6 +2634,8 @@ def main(argv: list[str] | None = None) -> int:
     win._fit_to_screen()
     if hidden and win.tray is not None:
         win.hide()
+    if win._auto_start and "--screenshot" not in argv:
+        QTimer.singleShot(500, win._start)
 
     if "--screenshot" in argv:
         out = (argv[argv.index("--screenshot") + 1]
