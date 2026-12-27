@@ -2721,7 +2721,8 @@ def _serve_single_instance(win: "MainWindow") -> QLocalServer:
         win._show_window()
 
     server.newConnection.connect(on_new_connection)
-    server.listen(SOCKET_NAME)
+    if not server.listen(SOCKET_NAME):
+        return None
     return server
 
 
@@ -2760,7 +2761,12 @@ def main(argv: list[str] | None = None) -> int:
     win = MainWindow()
     app.setPalette(_palette())
     app.setStyleSheet(STYLE)
-    win._instance_server = _serve_single_instance(win)
+    instance_server = _serve_single_instance(win)
+    if instance_server is None:
+        # Another instance won the race; don't create a second tray.
+        win.deleteLater()
+        return 0
+    win._instance_server = instance_server
     win.setup_tray()
     win.show()
     win._fit_to_screen()
