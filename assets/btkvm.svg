@@ -8,10 +8,34 @@
       <stop offset="0" stop-color="#1b2232"/>
       <stop offset="1" stop-color="#0c0f16"/>
     </linearGradient>
+    <clipPath id="tile">
+      <rect x="6" y="6" width="116" height="116" rx="28"/>
+    </clipPath>
   </defs>
+
   <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#bg)"/>
-  <rect x="24" y="34" width="50" height="35" rx="6" fill="url(#screen)" stroke="#ffffff" stroke-opacity=".92" stroke-width="3"/>
-  <rect x="54" y="59" width="50" height="35" rx="6" fill="url(#screen)" stroke="#ffffff" stroke-opacity=".92" stroke-width="3"/>
-  <path d="M62 51 L78 51 L78 72" fill="none" stroke="#ffffff" stroke-opacity=".95" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
-  <circle cx="78" cy="72" r="4" fill="#ffffff"/>
+  <g clip-path="url(#tile)">
+    <ellipse cx="64" cy="-8" rx="86" ry="46" fill="#ffffff" fill-opacity="0.16"/>
+  </g>
+
+  <!-- back screen -->
+  <rect x="16" y="24" width="46" height="34" rx="8" fill="url(#screen)"
+        stroke="#ffffff" stroke-opacity="0.62" stroke-width="4"/>
+  <path d="M39 58 L39 66 M31 66 L47 66" stroke="#ffffff" stroke-opacity="0.62"
+        stroke-width="4" stroke-linecap="round"/>
+
+  <!-- front screen -->
+  <rect x="46" y="54" width="66" height="48" rx="10" fill="url(#screen)"
+        stroke="#ffffff" stroke-opacity="0.95" stroke-width="5"/>
+  <path d="M79 102 L79 110 M69 110 L89 110" stroke="#ffffff" stroke-opacity="0.9"
+        stroke-width="5" stroke-linecap="round"/>
+
+  <!-- cursor on the front screen -->
+  <path d="M64 66 L64 90 L70 83 L76 93 L82 90 L76 81 L88 79 Z"
+        fill="#22d3ee" stroke="#0b0f16" stroke-width="2" stroke-linejoin="round"/>
+
+  <!-- handover link -->
+  <path d="M62 40 C 84 36, 96 50, 78 62" fill="none" stroke="#ffffff"
+        stroke-opacity="0.92" stroke-width="5" stroke-linecap="round"/>
+  <circle cx="78" cy="62" r="5" fill="#ffffff"/>
 </svg>

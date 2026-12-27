@@ -139,6 +139,8 @@ class LinkManager:
         self._active_session = ""
         self._peer_wifi_host = ""
         self._peer_wifi_port = cfg.wifi_port
+        self._peer_paths: list[str] = []
+        self._retry_count: dict[str, int] = {}
         self._maintenance_thread: threading.Thread | None = None
         self._maintenance_stop = threading.Event()
         self._attach_workers: dict[str, tuple[threading.Thread, threading.Event]] = {}
@@ -219,6 +221,27 @@ class LinkManager:
     def _put_result(results, label, trans, peer, error) -> None:
         results.put((label, trans, peer, error))
 
+    def _launch_accept_worker(self, label: str, srv: socket.socket,
+                              stop: threading.Event, cancel: _CancelAll,
+                              results: queue.Queue) -> threading.Thread:
+        """Start an accept worker and remember it so we never run two for one label."""
+
+        def run() -> None:
+            try:
+                self._accept_worker(label, srv, stop, cancel, results)
+            finally:
+                with self._lock:
+                    current = self._attach_workers.get(label)
+                    if current is not None and current[0] is threading.current_thread():
+                        self._attach_workers.pop(label, None)
+
+        thread = threading.Thread(target=run, daemon=True,
+                                  name=f"btkvm-accept-{label.lower()}")
+        with self._lock:
+            self._attach_workers[label] = (thread, stop)
+        thread.start()
+        return thread
+
     def _accept_worker(self, label: str, srv: socket.socket,
                        stop: threading.Event, cancel: _CancelAll,
                        results: queue.Queue) -> None:
@@ -234,6 +257,14 @@ class LinkManager:
                     self._drop_listener(label)
                     if not stop.is_set() and not cancel.is_set():
                         self._put_result(results, label, None, None, ex)
+                    return
+                if stop.is_set() or cancel.is_set():
+                    # A late connection must not be consumed and killed here;
+                    # the maintenance worker will take the next one.
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
                     return
                 sock.settimeout(None)
                 trans = transport.Transport(sock)
@@ -390,6 +421,9 @@ class LinkManager:
         else:
             self._active_session = self.session_id
             self.info["paths"] = list(self.path_labels)
+        peer_paths = peer.get("paths")
+        if isinstance(peer_paths, list) and peer_paths:
+            self._peer_paths = [str(x) for x in peer_paths]
         peer_ip = str(peer.get("wifi_ip", "") or "")
         if peer_ip:
             self._peer_wifi_host = peer_ip
@@ -406,12 +440,10 @@ class LinkManager:
         results: queue.Queue = queue.Queue()
         stop = threading.Event()
         cancel = _CancelAll(self.cancel, stop, self._abort)
+        workers = []
         for label, srv in listeners:
-            threading.Thread(
-                target=self._accept_worker,
-                args=(label, srv, stop, cancel, results),
-                daemon=True, name=f"btkvm-accept-{label.lower()}",
-            ).start()
+            workers.append(
+                self._launch_accept_worker(label, srv, stop, cancel, results))
 
         # The first peer tells us how many carriers the client requested.
         expected = len(listeners)
@@ -424,6 +456,21 @@ class LinkManager:
             first = errors[0][1] if errors else None
             raise LinkError(f"no peer connected: {first}" if first
                             else "no peer connected")
+
+        # Give the initial accept workers a moment to notice `stop` so they
+        # cannot steal the connection the maintenance worker is waiting for.
+        for worker in workers:
+            worker.join(timeout=0.6)
+        while True:
+            try:
+                _label, late, _peer, _err = results.get_nowait()
+            except queue.Empty:
+                break
+            if late is not None:
+                try:
+                    late.close()
+                except Exception:
+                    pass
 
         by_label = {label: (trans, peer)
                     for label, trans, peer in successes}
@@ -484,12 +531,22 @@ class LinkManager:
         self._maintenance_thread = thread
         thread.start()
 
-    def _retry_log(self, label: str, message: str) -> None:
+    def _retry_log(self, key: str, message: str, interval: float = 5.0) -> None:
         now = time.monotonic()
-        last = self._retry_log_at.get(label, 0.0)
-        if now - last >= 5.0:
-            self._retry_log_at[label] = now
+        last = self._retry_log_at.get(key, 0.0)
+        if now - last >= interval:
+            self._retry_log_at[key] = now
             self._log(message)
+
+    def _retry_failed(self, label: str, where: str, ex: Exception) -> None:
+        count = self._retry_count.get(label, 0) + 1
+        self._retry_count[label] = count
+        self._retry_log(f"{label}-err", f"{label} reconnect failed: {ex}")
+        if count in (3, 10, 30):
+            self._log(
+                f"{label} is still unreachable after ~{count} attempts "
+                f"({where}). Check that the other machine is listening there "
+                "and that its firewall allows it.")
 
     def _maintain(self, rt, stop: threading.Event) -> None:
         while (not stop.is_set() and not self.cancel.is_set()
@@ -515,11 +572,23 @@ class LinkManager:
                     host = self.cfg.wifi_host or self._peer_wifi_host
                     if not host:
                         self._retry_log(
-                            "Wi-Fi", "Wi-Fi address not discovered yet; "
-                            "waiting for an active Bluetooth link")
+                            "Wi-Fi-addr",
+                            "Wi-Fi address not discovered yet; waiting for "
+                            "an active Bluetooth link", interval=20.0)
                         continue
-                self._retry_log(label, f"Trying to restore the {label} link…")
-                self._attach_client_path(label, rt)
+                if self._peer_paths and label not in self._peer_paths:
+                    self._retry_log(
+                        f"{label}-skip",
+                        f"The other machine does not offer {label}; not "
+                        "retrying it", interval=60.0)
+                    continue
+                where = (f"{host}:{self._peer_wifi_port}"
+                         if label == "Wi-Fi"
+                         else f"{host} channel {self.cfg.bt_channel}")
+                self._retry_log(
+                    f"{label}-try",
+                    f"Trying to restore the {label} link to {where}…")
+                self._attach_client_path(label, rt, where)
             if self.cancel.wait(1.0):
                 return
             if self._abort.wait(0.1):
@@ -531,11 +600,19 @@ class LinkManager:
             if existing is not None and existing[0].is_alive():
                 return
             stop = threading.Event()
+
+            def run(srv=srv, rt=rt, stop=stop, label=label) -> None:
+                try:
+                    self._attach_accept_worker(label, srv, rt, stop)
+                finally:
+                    with self._lock:
+                        current = self._attach_workers.get(label)
+                        if current is not None and current[0] is threading.current_thread():
+                            self._attach_workers.pop(label, None)
+
             thread = threading.Thread(
-                target=self._attach_accept_worker,
-                args=(label, srv, rt, stop), daemon=True,
-                name=f"btkvm-reattach-{label.lower()}",
-            )
+                target=run, daemon=True,
+                name=f"btkvm-reattach-{label.lower()}")
             self._attach_workers[label] = (thread, stop)
             thread.start()
 
@@ -580,14 +657,16 @@ class LinkManager:
                             pass
                     if stop.is_set() or cancel.is_set():
                         return
-                    self._log(f"{label}: reconnect attempt failed ({ex})")
+                    self._retry_log(
+                        f"{label}-srv-err",
+                        f"{label}: reconnect attempt failed ({ex})")
         finally:
             with self._lock:
                 current = self._attach_workers.get(label)
                 if current is not None and current[0] is threading.current_thread():
                     self._attach_workers.pop(label, None)
 
-    def _attach_client_path(self, label: str, rt) -> None:
+    def _attach_client_path(self, label: str, rt, where: str = "") -> None:
         stop = threading.Event()
         cancel = _CancelAll(self.cancel, stop, self._abort)
         sock = None
@@ -606,6 +685,7 @@ class LinkManager:
             peer = handshake(trans, self.info, False, cancel=cancel)
             if rt.add_path(label, trans):
                 trans = None
+                self._retry_count.pop(label, None)
             else:
                 trans.close()
                 trans = None
@@ -618,7 +698,7 @@ class LinkManager:
                 except OSError:
                     pass
             if not cancel.is_set():
-                self._retry_log(label, f"{label} reconnect failed: {ex}")
+                self._retry_failed(label, where or label, ex)
         finally:
             stop.set()
 

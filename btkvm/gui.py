@@ -20,8 +20,10 @@ from PySide6.QtCore import (
     Signal, QObject,
 )
 from PySide6.QtGui import (
-    QAction, QColor, QFont, QIcon, QLinearGradient, QPainter, QPen,
+    QAction, QColor, QFont, QIcon, QLinearGradient, QPainter, QPainterPath,
+    QPen, QPixmap,
 )
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog,
     QDialogButtonBox, QFrame, QGraphicsOpacityEffect, QGridLayout,
@@ -358,6 +360,8 @@ class Pill(QFrame):
 
 
 class Logo(QWidget):
+    """App mark: two overlapping screens joined by a handover link."""
+
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.setFixedSize(46, 46)
@@ -373,17 +377,98 @@ class Logo(QWidget):
         p.setBrush(grad)
         p.drawRoundedRect(r, 13, 13)
 
-        # Two little screens + link
-        p.setBrush(QColor("#0c0f16"))
-        p.setPen(QPen(QColor(255, 255, 255, 220), 1.6))
-        left = QRectF(8, 13, 17, 12)
-        right = QRectF(21, 21, 17, 12)
-        p.drawRoundedRect(left, 2.5, 2.5)
-        p.drawRoundedRect(right, 2.5, 2.5)
-        p.setPen(QPen(QColor(255, 255, 255, 220), 1.4))
-        p.drawLine(QPointF(25, 17), QPointF(29, 17))
-        p.drawLine(QPointF(29, 17), QPointF(29, 27))
-        p.drawLine(QPointF(29, 27), QPointF(32, 27))
+        # soft gloss across the top
+        gloss = QPainterPath()
+        gloss.addRoundedRect(r, 13, 13)
+        p.setClipPath(gloss)
+        p.setBrush(QColor(255, 255, 255, 34))
+        p.drawEllipse(QRectF(-4, -14, 54, 34))
+        p.setClipping(False)
+
+        # back screen
+        back = QRectF(9, 13, 21, 16)
+        p.setPen(QPen(QColor(255, 255, 255, 150), 2.0))
+        p.setBrush(QColor("#0e131c"))
+        p.drawRoundedRect(back, 4, 4)
+        p.setPen(QPen(QColor(255, 255, 255, 120), 1.6))
+        p.drawLine(QPointF(back.center().x(), back.bottom()),
+                   QPointF(back.center().x(), back.bottom() + 3))
+        p.drawLine(QPointF(back.center().x() - 5, back.bottom() + 3),
+                   QPointF(back.center().x() + 5, back.bottom() + 3))
+
+        # front screen (brighter, on top)
+        front = QRectF(23, 24, 25, 19)
+        p.setPen(QPen(QColor(255, 255, 255, 245), 2.6))
+        p.setBrush(QColor("#0b0f16"))
+        p.drawRoundedRect(front, 5, 5)
+        p.setPen(QPen(QColor(255, 255, 255, 150), 1.8))
+        p.drawLine(QPointF(front.center().x(), front.bottom()),
+                   QPointF(front.center().x(), front.bottom() + 3))
+        p.drawLine(QPointF(front.center().x() - 6, front.bottom() + 3),
+                   QPointF(front.center().x() + 6, front.bottom() + 3))
+
+        # little cursor on the front screen
+        cur = QPainterPath()
+        cur.moveTo(31, 31)
+        cur.lineTo(31, 40)
+        cur.lineTo(34.5, 36.8)
+        cur.lineTo(37, 41)
+        cur.lineTo(39, 40)
+        cur.lineTo(36.5, 36)
+        cur.lineTo(41, 35)
+        cur.closeSubpath()
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(ACCENT_2))
+        p.drawPath(cur)
+
+        # link between the screens
+        p.setPen(QPen(QColor(255, 255, 255, 210), 2.0))
+        p.setBrush(Qt.NoBrush)
+        path = QPainterPath()
+        path.moveTo(31, 20)
+        path.cubicTo(40, 18, 42, 26, 36, 30)
+        p.drawPath(path)
+        p.setBrush(QColor(255, 255, 255, 235))
+        p.setPen(Qt.NoPen)
+        p.drawEllipse(QPointF(36, 30), 2.6, 2.6)
+
+
+def make_status_icon(state: str) -> QIcon:
+    """Tray/window icon tinted by link state: idle, busy, active, warn, error."""
+    colors = {
+        "idle": "#9aa4bb",
+        "busy": AMBER,
+        "active": GREEN,
+        "warn": AMBER,
+        "error": RED,
+    }
+    pm = QPixmap(64, 64)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    r = QRectF(4, 4, 56, 56)
+    grad = QLinearGradient(r.topLeft(), r.bottomRight())
+    grad.setColorAt(0, QColor(ACCENT))
+    grad.setColorAt(1, QColor(ACCENT_2))
+    p.setPen(Qt.NoPen)
+    p.setBrush(grad)
+    p.drawRoundedRect(r, 16, 16)
+
+    back = QRectF(13, 17, 24, 18)
+    p.setPen(QPen(QColor(255, 255, 255, 160), 3.0))
+    p.setBrush(QColor("#0e131c"))
+    p.drawRoundedRect(back, 5, 5)
+    front = QRectF(27, 30, 27, 21)
+    p.setPen(QPen(QColor(255, 255, 255, 245), 3.4))
+    p.setBrush(QColor("#0b0f16"))
+    p.drawRoundedRect(front, 6, 6)
+
+    # status bead with a dark ring so it reads at 16 px
+    p.setPen(QPen(QColor("#0b0d13"), 5))
+    p.setBrush(QColor(colors.get(state, "#9aa4bb")))
+    p.drawEllipse(QPointF(51, 51), 9, 9)
+    p.end()
+    return QIcon(pm)
 
 
 class ScreenLink(QWidget):
@@ -2530,6 +2615,17 @@ class MainWindow(QMainWindow):
             self.wifi_reconnect_btn.setEnabled(active)
         if self.tray is None:
             return
+        if self.phase == "error":
+            state = "error"
+        elif self.phase == "reconnecting":
+            state = "warn"
+        elif self.phase == "active":
+            state = "active"
+        elif self.phase in ("starting", "waiting", "connecting", "stopping"):
+            state = "busy"
+        else:
+            state = "idle"
+        self.tray.setIcon(make_status_icon(state))
         self.act_start_stop.setText("Stop sharing" if active else "Start sharing")
         self.act_start_stop.setEnabled(True)
         if self.focus == "peer":
@@ -2597,6 +2693,38 @@ class MainWindow(QMainWindow):
 # --------------------------------------------------------------------------- #
 # Entry point
 # --------------------------------------------------------------------------- #
+SOCKET_NAME = "btkvm-gui"
+
+
+def _already_running() -> bool:
+    """True if another btkvm GUI is already running (asks it to show itself)."""
+    sock = QLocalSocket()
+    sock.connectToServer(SOCKET_NAME)
+    if not sock.waitForConnected(250):
+        return False
+    sock.write(b"show")
+    sock.flush()
+    sock.waitForBytesWritten(250)
+    sock.disconnectFromServer()
+    return True
+
+
+def _serve_single_instance(win: "MainWindow") -> QLocalServer:
+    QLocalServer.removeServer(SOCKET_NAME)
+    server = QLocalServer()
+
+    def on_new_connection() -> None:
+        conn = server.nextPendingConnection()
+        if conn is None:
+            return
+        conn.readyRead.connect(lambda c=conn: (c.readAll(), c.close()))
+        win._show_window()
+
+    server.newConnection.connect(on_new_connection)
+    server.listen(SOCKET_NAME)
+    return server
+
+
 def _palette():
     from PySide6.QtGui import QPalette
     pal = QPalette()
@@ -2621,6 +2749,9 @@ def main(argv: list[str] | None = None) -> int:
     app.setStyle("Fusion")
     app.setPalette(_palette())
 
+    if _already_running():
+        return 0
+
     icon_path = Path(__file__).resolve().parent.parent / "assets" / "btkvm.svg"
     if icon_path.exists():
         app.setWindowIcon(QIcon(str(icon_path)))
@@ -2629,6 +2760,7 @@ def main(argv: list[str] | None = None) -> int:
     win = MainWindow()
     app.setPalette(_palette())
     app.setStyleSheet(STYLE)
+    win._instance_server = _serve_single_instance(win)
     win.setup_tray()
     win.show()
     win._fit_to_screen()

@@ -125,6 +125,9 @@ The server prints its reachable address when it starts (`peer can use …`).
 
 - Closing the window hides it to the tray while the session keeps running.
   The tray menu and the ☰ menu have Show, Start/Stop, Preferences and Quit.
+  The tray icon follows the link state (grey idle, amber connecting, green
+  active, red error), and only one window runs at a time — launching the app
+  again just brings the existing one forward.
 - Dark and Light themes in Preferences → Appearance, applied immediately.
 - `gui --hidden` starts minimized to the tray (that's what autostart uses).
 - The session log can be copied or cleared with the buttons above it.
